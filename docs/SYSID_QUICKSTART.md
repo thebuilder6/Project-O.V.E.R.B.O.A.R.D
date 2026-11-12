@@ -59,6 +59,22 @@ run_id,stop,x_m,y_m,heading_deg
 row per stop in order (`stop` = 0, 1, 2, ...). If you combine session files,
 prefix the printed id with the file stem, for example `session1:1`.
 
+### UMBmark squares and weigh-in
+
+The sheet also carries the wheel-geometry pair and the body mass:
+
+```csv
+test,repeat,stop,x_mm,y_mm,turn_right_deg,mass_kg
+square_cw,0,0,12,-4,3,
+square_ccw,0,0,-8,6,-2,
+weigh_in,0,0,,,,0.851
+weigh_in,1,0,,,,0.850
+weigh_in,2,0,,,,0.852
+```
+
+- `square_cw` / `square_ccw`: 150 mm squares, driven slowly so slip stays out. The cw+ccw pair separates per-side radii (`kL`, `kR`) from the effective wheelbase (`b_eff_m`); one direction alone cannot.
+- `weigh_in`: mass with battery on a kitchen scale, three repeats (pick up and replace each time). Fills `mass` + 95% range; turn steps fill the yaw `inertia` the same way.
+
 To keep the measurements by test name and repeat instead of by run id, fill in
 a sheet and let the tool do the bookkeeping:
 

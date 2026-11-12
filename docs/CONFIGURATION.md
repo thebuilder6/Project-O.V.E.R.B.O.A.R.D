@@ -59,6 +59,21 @@ Canonical and legacy key names are both understood, for example `track_width`/`d
 | `gravity` | m/s² | 9.81 | Gravitational acceleration. |
 | `torque_headroom` | — | 0.85 | Fraction of the motor torque curve available to the planner. |
 | `speed_headroom` | — | 0.90 | Fraction of no-load wheel speed available to the planner. |
+| `width_m` | m | 0.16 | Chassis width for body-box clearance. |
+| `length_m` | m | 0.18 | Chassis length. |
+| `front_bumper_m` | m | 0.10 | Axle to front bumper. |
+| `back_bumper_m` | m | 0.08 | Axle to rear bumper. |
+| `lever_arm_m` | m | 0.10 | Axle centre to tool tip (lever-arms heading spread). |
+
+### Chassis, hardware, and executor limit
+
+`width_m/length_m/front_bumper_m/back_bumper_m` form the heading-aware body box `--field-clearance` prices (clamped 0.005-0.05 m). `hardware` holds hub axes and port/dir mappings synced to `pybricks_code/robot_config.py` by `sync_pybricks_robot_config` (e.g. `motor_left_port: Port.F`, `hub_top_side: Axis.Z`). The optimizer's wheel-acceleration ceiling comes from one schema only:
+
+```json
+"digital_twin": { "actuator": { "straight": { "accel_limit": 7.8 } } }
+```
+
+parsed as `RobotConfig.accel_limit_m_s2` (Q11); absent = no bound.
 
 ### Force model
 
@@ -199,6 +214,7 @@ python -m overboard.main -c examples/fll_choreo.json -w examples/example_straigh
 - `-n, --samples`: Samples per segment (default 10).
 - `-a, --accuracy-weight`: Smoothness/jerk weight (0 = time-optimal).
 - `--force-weight`: Soft wheel-force and traction-utilisation penalty in the NLP objective (0 = none, the default). The hard per-wheel limits apply either way.
+- `--fast-polish`: Warm pass with a 200-iteration budget, then a cold finish from that iterate (2.6x faster on large missions; same trajectory when inside budget).
 - `--polish`: The post-solve gradient polish. The reachability rollout is differentiated, and the plan is re-solved with the samples the gradient points at weighted; the better of the two plans is kept. Off by default; needs JAX.
 - `--candidates`: Candidates to solve and compare with `--validate` (default 2). The planner's three frontier candidates (`frontier_sprint`, `frontier_sweeper`, `frontier_exploratory`) are solved and `N` shortens that list; the decision score selects the one to export. `1` disables the comparison.
 - `--stop-waypoints "0,2,4"`: Comma-separated stop indices.

@@ -60,8 +60,9 @@ The canonical and legacy key names are normalized (`track_width`/`differentialTr
 | `front_bumper_m` | 0.10 | m |
 | `back_bumper_m` | 0.08 | m |
 | `lever_arm_m` | 0.10 | m |
-| `color_sensor_offsets` | `{'left': (0.06, -0.03), 'right': (0.06, 0.03)}` | m |
+| `color_sensor_offsets` | `{'left': (0.06, -0.03), 'right': (0.06, 0.03)}` | m | Sensor positions in robot frame |
 | `hardware` | hub axes & motor/sensor port mapping | — |
+| `accel_limit_m_s2` | `None` | m/s² | Wheel-acceleration ceiling from `digital_twin.actuator` (Q11); `None` = no bound |
 | `uncertainties` | see below | — |
 
 ### `uncertainties`
@@ -123,6 +124,19 @@ Worst-case per-wheel force limit matching the lower bound used by Immrax.
 
 CasADi version of the robust limit.
 
+#### `get_motor_linear_limits(apply_headroom=True) -> tuple[float, float]`
+
+Returns `(f_stall_per_wheel, v_noload_wheel)` in `(N, m/s)`: the DC motor linear
+characteristic `F(v) = F_stall * (1 - |v| / v_noload)` evaluated per wheel.
+With headroom it uses the robust radii/headroom from `get_robust_force_params`;
+without it the nominal radius and no headroom.
+
+#### `to_dict() / as_dict() -> dict`
+
+Serializes the config to the clean `config.json` layout (`to_dict` builds it;
+`as_dict` is the same dict). Includes mass, geometry, motor, friction, chassis,
+sensor offsets, hardware, and the normalized `uncertainties`.
+
 ### Calibration and Hardware Sync
 
 #### `apply_measured_motor(t_max_nm=None, t_max_range=None, no_load_speed_rad_s=None) -> dict`
@@ -137,13 +151,13 @@ constraint and still trip the validator (KI-010).
 #### `apply_sysid_fit(twin) -> dict`
 
 Performs a full merge of a digital-twin fit (`DigitalTwinConfig` or `dict`) into `RobotConfig`:
-- Updates effective `wheel_radius` (scaled by measured odometry `distance_scale`).
-- Updates effective `track_width` (scaled by measured odometry `heading_scale`).
-- Updates motor curve (`t_max_nm`, `v_max_rad_s`, and derived/measured `t_max_range`) by
-  delegating to `apply_measured_motor`.
-- Updates `gear_backlash_m` from calibrated backlash tests.
-- Updates `rolling_resistance` from braking slip tests.
-- Updates 95% confidence intervals for actuator gain and heading drift.
+- Updates the motor curve (`t_max_nm`, `v_max_rad_s` via `measured_motor`, and the derived/measured `t_max_range`) by delegating to `apply_measured_motor`.
+- Updates geometry belief-first (Q25-1): when `twin.wheel_geometry_tuple()` is present, `effective_r = base_r * (kL + kR) / 2` and `effective_track = b_eff_m`; otherwise scales `wheel_radius` by odometry `distance_scale` and `track_width` by `heading_scale` (declared-track integration stays in the validator).
+- Updates `gear_backlash_m` (`±20%`) or `backlash_reverse_delay_s` from calibrated backlash tests.
+- Updates `rolling_resistance` from `slip.brake_ratio_median`.
+- Updates `actuator_gain_range`, and sets `accel_limit_m_s2 = twin.actuator_accel_limit()` (Q11 bound the optimizer reads).
+- Updates `drift_deg_per_m` from the fitted drift range.
+- Merges weighed mass (`twin.measured_mass_kg()` + 95% range into `mass`/`mass_kg`) and turn-step yaw inertia (`twin.measured_inertia_kg_m2()` + range into `inertia`/`inertia_kg_m2`); the inertia is the body-side value and already includes reflected rotor inertia.
 
 #### `sync_pybricks_robot_config(path=None) -> bool`
 

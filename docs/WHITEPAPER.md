@@ -739,31 +739,38 @@ The path-planning side of this list — the seed heuristics, the timing models, 
 --preset [fast|safe]           named starting point; explicit options win
 -n, --samples INTEGER          samples per segment
 -a, --accuracy-weight FLOAT    smoothness/jerk weight
---candidates INTEGER RANGE     candidates to solve and compare with --validate
-                              (default 2; seed/timing combinations in the
-                              stock set, the three frontier candidates in
-                              the unified one)
+--candidates INTEGER           frontier candidates to solve (default 2)
 --stop-waypoints TEXT          comma-separated stop indices
 --events TEXT                  comma-separated index:event pairs
 --unified / --no-unified       removed: the 3-Pillar engine is the only planner
 --simple                       removed: the 3-Pillar engine is the only planner
---per-segment-dt               removed: every candidate uses per-segment intervals
---uniform-dt                   removed: the equal-duration model was retired
+--per-segment-dt / --uniform-dt removed: every candidate uses per-segment intervals
 --no-parallel                  solve candidates in this process
 --workers INTEGER              worker processes for parallel candidates
+--fast-polish                  warm pass at 200 iters, then cold finish
+--polish                       post-solve gradient polish via JAX autodiff (off)
 --validate / --no-validate     CPU + Immrax gate; requires JAX
+--best-effort                  export accuracy-only failure marked unapproved
+--envelope-limit FLOAT         reachability radius in m (0.001-0.05, default 0.02)
+--envelope-limit-per-metre FLOAT  extra allowance per metre (0-0.05)
+--field-clearance TEXT         field-aware gates from one field model
+--target-time / --max-time FLOAT  duration scoring budget (s)
+--jerk-target / --jerk-max FLOAT   motion-quality jerk bounds (default 10/20)
+--scoring-profile TEXT         precision | balanced (default) | speed
+--accept-score INTEGER         accept failed candidate scoring >= N (1-100)
 --sysid-fit PATH               optional fitted actuator/odometry model
                               (requires --validate)
 --export-format                none | controller | python | python-compact
 --controller-dt FLOAT          controller timestep
---benchmark                    write <output>_stats.json
+--benchmark                    write <output>_stats.json after the gate
+--push-hub / --hub-conn / --hub-name / --hub-log  hub deploy options
 --plot / --animate             blocking visualization
---iteration-history PATH       write the iteration history to JSON
+--iteration-history PATH / --candidates-out PATH  convergence / comparison JSON
 --control-dt FLOAT             the control period the validator models
---propagation [plant|tick]     the reachability model the gate uses
---pyramid, --pyramid-candidates, --h-adaptive
-                              the JAX screen-then-refine pyramid (off by default)
---surrogate-polish             deprecated: the engine is gone
+--pick-candidate INTEGER       export this passing candidate (needs --validate)
+--propagation [plant|tick]     the reachability model the gate uses (default plant)
+--pyramid, --pyramid-candidates, --h-adaptive, --surrogate-polish
+                              removed: the JAX screen-then-refine pyramid is gone
 --force-weight FLOAT           price wheel-force utilisation in the objective
 -v, --verbose                  show solver internals
 -q, --quiet                    suppress progress output

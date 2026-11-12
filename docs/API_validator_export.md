@@ -88,6 +88,10 @@ Returns:
 - `tortuosity`
 - `velocity_chattering`
 - `avg_force_utilization` and `max_force_utilization` (reported as 0 when `robot_cfg` is omitted)
+- `rms_wheel_force_n`: time-weighted RMS wheel force (N)
+- `rms_force_utilization`: RMS force over the robust stall force
+- `peak_traction_utilization`: max force over the per-wheel traction limit
+- `slip_risk_penalty`: quadratic penalty above the 70% utilization dead-zone
 
 `compute_metrics` does not validate; it only reports. Force utilization is computed against the nominal motor curve, not the robust limits.
 
@@ -111,6 +115,8 @@ Returns:
 - `slip_risk_penalty` and `peak_utilization`
 - `rms_wheel_force_n` and `rms_force_utilization`
 - `tracking_error_m`, `rms_tracking_error_m` and `stop_tracking_error_m`
+- `checkpoint_indices`: stop + final sample indices measured for precision
+- `checkpoint_spreads_m`: per-checkpoint precision spread (`sqrt(r^2 + (L_arm*dtheta)^2)`)
 
 **Usage.** The tracking error comes from the Immrax report when one is supplied (the per-sample closed-loop error), and from the CPU audit's forward integration otherwise. The reachability spread comes from the Immrax report's per-sample envelopes, and from the envelopes attached to the samples if there is no report. `weights` overrides the default weights; `stop_sample_indices` are the sample indices of the stops, and the final sample is always a checkpoint.
 
@@ -333,11 +339,22 @@ The compiled `jax.lax.scan` path in `overboard/verification/reachability_engine.
 shipped execution engine. With fewer than two samples, or with non-monotone timestamps, the report is `inf`/`diverged` rather than
 empty, so a failed solve never reads as a clean tube.
 
+### `CompiledReachabilityEngine`
+
+Pure-JAX engine behind the report (`evaluate_states` / `sample_sensitivities` / `evaluate_batch_vmap` / `compute_reachability_report`):
+- `evaluate_states(states, dts, sample_to_segment, w_lower=None, w_upper=None)`: JIT scan over `(N, 5)` states against interval bounds; returns tracking/heading errors, envelope radii, boxes.
+- `sample_sensitivities(states, dts, sample_to_segment, safety_gate_m=0.005, tube_gate_m=0.020)`: reverse-mode `value_and_grad` of the gate-violation loss (`dL/dX`, `dL/ddt`); feeds `--polish` sample weights.
+- `evaluate_batch_vmap(batch_states, batch_dts, sample_to_segment)`: `vmap` over candidates in parallel.
+- `compute_reachability_report(..., gain_partitions=1)`: with `k > 1`, splits motor-gain `w[6]` into `k` sub-intervals, propagates via `vmap`, hulls the boxes and intersects with the unpartitioned box (envelope can only shrink; tracking errors stay from the unpartitioned run).
+
 ## The digital twin
 
 `ImmraxValidator` takes an optional `DigitalTwinConfig` (`overboard/sysid/digital_twin.py`,
 `load_sysid_fit(path)`, fed by `--sysid-fit`) describing how the *deployed* controller and
-DriveBase respond, as opposed to `RobotConfig`'s description of the physical robot. A plan without
+DriveBase respond, as opposed to `RobotConfig`'s description of the physical robot. Key fit blocks:
+`WheelGeometryFit` (UMBmark `kL/kR/b_eff_m`), `BodyParameterFit` (weighed `mass_kg`, turn-step
+`inertia_kg_m2` with 95% ranges), `StallTorqueFit` (wall-push `t_max_nm` + range), `DrivetrainFit`
+(free-spin `no_load_speed_rad_s` + range). A plan without
 a fit behaves exactly as before; every mechanism is inert unless the fit supplies its parameter.
 What the plant applies:
 

@@ -1,6 +1,6 @@
 # TOPIC-014 Gate-hole: propagation/inclusion not persisted
 
-Status: OPEN
+Status: MERGED (b369be3)
 Author: verification | Adversary: architect | Arbiter: robotics
 Owners: [verification]
 Target-Symbols: [overboard/main.py::_build_validation_record, overboard/deploy/hub_deploy.py::check_trajectory_approval]

@@ -1,6 +1,6 @@
 # TOPIC-020 Dead code (selector + timing)
 
-Status: OPEN
+Status: MERGED (b549a79)
 Author: architect | Adversary: librarian | Arbiter: verification
 Owners: [architect]
 Target-Symbols: [overboard/main.py::_select_attempt, overboard/main.py::_studio_options]
