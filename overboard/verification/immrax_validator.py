@@ -176,7 +176,10 @@ def project_wall_datum_interval(
         t_mid = tx * mid_x + ty * mid_y
         t_half = abs(tx) * hx + abs(ty) * hy
         if wall_datum_coord is not None:
-            n_nom = nx * float(wall_datum_coord[0]) + ny * float(wall_datum_coord[1])
+            if hasattr(wall_datum_coord, "__len__"):
+                n_nom = nx * float(wall_datum_coord[0]) + ny * float(wall_datum_coord[1])
+            else:
+                n_nom = float(wall_datum_coord)
         else:
             n_nom = nx * mid_x + ny * mid_y
 
@@ -207,7 +210,10 @@ def project_wall_datum_interval(
         t_mid = tx * mid_x + ty * mid_y
         t_half = abs(tx) * hx + abs(ty) * hy
         if wall_datum_coord is not None:
-            n_nom = nx * float(wall_datum_coord[0]) + ny * float(wall_datum_coord[1])
+            if hasattr(wall_datum_coord, "__len__"):
+                n_nom = nx * float(wall_datum_coord[0]) + ny * float(wall_datum_coord[1])
+            else:
+                n_nom = float(wall_datum_coord)
         else:
             n_nom = nx * mid_x + ny * mid_y
 
@@ -783,10 +789,11 @@ class ClosedLoopTickMap(immrax.system.System):
 
     def __init__(self, plant, controller, track_width,
                  substeps: int = PLANT_SUBSTEPS,
-                 carry_belief: bool = False,
+                 carry_belief: bool = True,
                  belief_scale=(1.0, 1.0), gyro_bias: float = 0.0,
                  delay_ticks: int = 0, wheel_state: str = "wheels",
-                 belief_mode: str = "estimate"):
+                 belief_mode: str = "estimate",
+                 wheel_geom=None):
         self.evolution = "discrete"
         self.plant = plant
         self.controller = controller
@@ -798,6 +805,10 @@ class ClosedLoopTickMap(immrax.system.System):
         self.gyro_bias = float(gyro_bias)
         self.delay_ticks = int(delay_ticks)
         self.wheel_state = wheel_state
+        self.wheel_geom = (
+            tuple(float(v) for v in wheel_geom)
+            if wheel_geom is not None else None
+        )
         if belief_mode not in BELIEF_MODES:
             raise ValueError(
                 f"belief_mode must be one of {BELIEF_MODES}, "
@@ -888,6 +899,29 @@ class ClosedLoopTickMap(immrax.system.System):
         vl, vr = v_mean, v_diff
         return (vl + vr) / 2.0, (vr - vl) / self.track_width
 
+    def _truth_motion(self, plant_x):
+        """True forward speed and turn rate, accounting for wheel geometry."""
+        if self.wheel_geom is None:
+            return self._wheel_motion(plant_x)
+        k_l, k_r, b_eff = self.wheel_geom
+        v_mean = plant_x[3]
+        v_diff = plant_x[4]
+        if self.wheel_state == "mean_diff":
+            vl = v_mean - 0.5 * v_diff
+            vr = v_mean + 0.5 * v_diff
+        else:
+            vl, vr = v_mean, v_diff
+        vl_true = vl * k_l
+        vr_true = vr * k_r
+        return 0.5 * (vl_true + vr_true), (vr_true - vl_true) / b_eff
+
+    def _belief_rates(self, plant_x):
+        """Odometry-reported forward speed and turn rate on the declared track."""
+        v_enc, omega_enc = self._wheel_motion(plant_x)
+        odo_v = v_enc * self.distance_scale
+        odo_w = omega_enc * self.heading_scale + self.gyro_bias
+        return odo_v, odo_w
+
     def _advance_error(self, error, plant_x, dt):
         """The estimate's error, advanced by the odometry minus the truth.
 
@@ -896,9 +930,8 @@ class ClosedLoopTickMap(immrax.system.System):
         truth's advance with the true turn rate and the true speed along
         the truth's heading. The difference between the two is the error.
         """
-        v_true, omega_true = self._wheel_motion(plant_x)
-        odo_v = v_true * self.distance_scale
-        odo_w = omega_true * self.heading_scale + self.gyro_bias
+        v_true, omega_true = self._truth_motion(plant_x)
+        odo_v, odo_w = self._belief_rates(plant_x)
 
         truth_heading = plant_x[2]
         e_heading = error[2]
@@ -915,9 +948,7 @@ class ClosedLoopTickMap(immrax.system.System):
 
     def _advance_belief(self, belief, plant_x, dt):
         """The robot's own pose estimate, advanced from the wheel motion."""
-        v_true, omega_true = self._wheel_motion(plant_x)
-        odo_v = v_true * self.distance_scale
-        odo_w = omega_true * self.heading_scale + self.gyro_bias
+        odo_v, odo_w = self._belief_rates(plant_x)
         # Indexed, not unpacked.  Unpacking a traced array is the JAX
         # "unstack" primitive, and Immrax's natural inclusion has no rule
         # for it, so the tick map dies with "unstack not in
@@ -1024,6 +1055,10 @@ class ImmraxValidator:
             digital_twin.gyro_z_bias_rad_s()
             if self._digital_twin_active else 0.0
         )
+        self.digital_twin_wheel_geom = (
+            digital_twin.wheel_geometry_tuple()
+            if self._digital_twin_active else None
+        )
         # The motor's stall torque, measured by pushing into a wall. The
         # config can only declare it, so without the measurement the force
         # limit is a guess. The measurement itself is carried by the robot
@@ -1089,7 +1124,8 @@ class ImmraxValidator:
                 gyro_bias=self.digital_twin_gyro_bias_rad_s,
                 delay_ticks=self._tick_delay_ticks,
                 wheel_state=self.wheel_state,
-                belief_mode=self.belief_mode)
+                belief_mode=self.belief_mode,
+                wheel_geom=self.digital_twin_wheel_geom)
             self.tick_emb_sys = _plant_embedding(self.tick_map,
                                                  self.tick_inclusion)
 

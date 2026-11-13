@@ -336,6 +336,7 @@ def detect_gyro_spike(
     times_s: Sequence[float],
     gyro_z_deg_s: Sequence[float],
     threshold_deg_s2: float = GYRO_SPIKE_THRESHOLD_DEG_S2,
+    w_cmd_deg_s: Optional[Sequence[float]] = None,
 ) -> Dict[str, Any]:
     """Detect external kicks, table jolts, or caster drops via |alpha_z| > 1200 deg/s^2."""
     t = np.asarray(times_s, dtype=float)
@@ -352,6 +353,15 @@ def detect_gyro_spike(
     dt = np.diff(t)
     dgz = np.diff(gz)
     valid = np.isfinite(dt) & np.isfinite(dgz) & (dt > 1e-6)
+    if w_cmd_deg_s is not None:
+        w_cmd = np.asarray(w_cmd_deg_s, dtype=float)
+        if w_cmd.size == t.size:
+            step_edges = np.nonzero(np.abs(np.diff(w_cmd)) > 10.0)[0]
+            for edge_idx in step_edges:
+                t_edge = float(t[edge_idx + 1])
+                # Mask brief motor spin-up/spin-down transient right after commanded step
+                in_step = (t[1:] >= t_edge - 1e-9) & (t[1:] <= t_edge + 0.15)
+                valid &= ~in_step
     if not np.any(valid):
         return {
             "flagged": False,
@@ -593,7 +603,12 @@ def audit_trial_run(
             gyro_rad = _col(run, "gyro_z_rad_s")
             gyro_deg = np.degrees(gyro_rad) if gyro_rad is not None else None
         if gyro_deg is not None:
-            gyro_res = detect_gyro_spike(times_s, gyro_deg, threshold_deg_s2=gyro_threshold_deg_s2)
+            gyro_res = detect_gyro_spike(
+                times_s,
+                gyro_deg,
+                threshold_deg_s2=gyro_threshold_deg_s2,
+                w_cmd_deg_s=_col(run, "w_cmd_deg_s"),
+            )
             metrics["peak_alpha_z_deg_s2"] = gyro_res["peak_alpha_z_deg_s2"]
             if gyro_res["flagged"]:
                 labels.append(LABEL_BUMP_DETECTED)
@@ -1066,6 +1081,7 @@ def fit_corner_box_brake_slip(
     Reads explicit ``META,brake_slip_ratio`` or measures coasting/braking
     wheel overrun after step-to-zero transitions in T1/T4/T5.
     """
+    meta_ratios: List[float] = []
     ratios: List[float] = []
     for run in runs:
         tid = normalize_trial_id(run.get("meta", {}).get("test") or run.get("name", ""))
@@ -1076,7 +1092,7 @@ def fit_corner_box_brake_slip(
             try:
                 val = float(meta["brake_slip_ratio"])
                 if math.isfinite(val) and 0.0 <= val < 0.5:
-                    ratios.append(val)
+                    meta_ratios.append(val)
                     continue
             except (TypeError, ValueError):
                 pass
@@ -1121,12 +1137,13 @@ def fit_corner_box_brake_slip(
                     slip_est = min(0.15, max(0.0, 0.1 * s_post / (s_pre + s_post)))
                 ratios.append(float(slip_est))
 
-    if not ratios:
+    final_ratios = meta_ratios if meta_ratios else ratios
+    if not final_ratios:
         return {"calibrated": False}
 
-    med = float(np.median(ratios))
-    lo = float(np.min(ratios))
-    hi = float(np.max(ratios))
+    med = float(np.median(final_ratios))
+    lo = float(np.min(final_ratios))
+    hi = float(np.max(final_ratios))
     return {
         "calibrated": True,
         "brake_ratio_median": med,

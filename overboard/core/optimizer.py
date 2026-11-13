@@ -1266,7 +1266,11 @@ class TrajectoryOptimizer:
                 except Exception:  # noqa: BLE001 - progress must never break the solve
                     pass
             
-            return self.format_output(params, N, segment_samples, waypoint_events), stats
+            return self.format_output(
+                params, N, segment_samples, waypoint_events,
+                fl_ff=fl_ff_arr if has_interaction else None,
+                fr_ff=fr_ff_arr if has_interaction else None,
+            ), stats
         except Exception as e:
             if verbose:
                 if "Maximum_Iterations_Exceeded" in str(e):
@@ -1305,7 +1309,11 @@ class TrajectoryOptimizer:
             }
             if "Maximum_Iterations_Exceeded" in str(e):
                 stats["iter_count"] = int(s_opts.get("max_iter", 0) or 0)
-            return self.format_output(params, N, segment_samples, waypoint_events), stats
+            return self.format_output(
+                params, N, segment_samples, waypoint_events,
+                fl_ff=fl_ff_arr if has_interaction else None,
+                fr_ff=fr_ff_arr if has_interaction else None,
+            ), stats
 
     def _compute_cost(
         self,
@@ -1418,7 +1426,15 @@ class TrajectoryOptimizer:
         times[-1] = starts[-1]
         return times
 
-    def format_output(self, params: np.ndarray, N: int, num_samples_per_segment: Union[int, Sequence[int]] = 10, waypoint_events: Optional[Dict[int, str]] = None) -> List[Dict[str, Any]]:
+    def format_output(
+        self,
+        params: np.ndarray,
+        N: int,
+        num_samples_per_segment: Union[int, Sequence[int]] = 10,
+        waypoint_events: Optional[Dict[int, str]] = None,
+        fl_ff: Optional[np.ndarray] = None,
+        fr_ff: Optional[np.ndarray] = None,
+    ) -> List[Dict[str, Any]]:
         if isinstance(num_samples_per_segment, (list, tuple, np.ndarray)):
             segment_samples = [int(s) for s in num_samples_per_segment]
             num_segments = len(segment_samples)
@@ -1452,6 +1468,10 @@ class TrajectoryOptimizer:
                 al, ar = 0.0, 0.0
 
             fl, fr = self.model.get_dynamics(vl, vr, al, ar)
+            if fl_ff is not None and k < len(fl_ff):
+                fl = float(fl) + float(fl_ff[k])
+            if fr_ff is not None and k < len(fr_ff):
+                fr = float(fr) + float(fr_ff[k])
             sample_dict = {
                 "t": float(times[k]),
                 "x": float(s[0]),

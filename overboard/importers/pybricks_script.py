@@ -1103,7 +1103,8 @@ def _annotate_speed_splits_and_boundaries(
                 c1.is_speed_split = True
                 c1.speed_split_group = group_id
                 c1.stroke_role = "action"
-                c1.boundary_reason = c1.boundary_reason or "speed_split_push"
+                if not c1.boundary_reason or c1.boundary_reason == "comment_hint":
+                    c1.boundary_reason = "speed_split_push"
 
                 # Extend if there are further decelerations in the same direction
                 j = i + 2
@@ -1115,7 +1116,8 @@ def _annotate_speed_splits_and_boundaries(
                         motion[j].is_speed_split = True
                         motion[j].speed_split_group = group_id
                         motion[j].stroke_role = "action"
-                        motion[j].boundary_reason = motion[j].boundary_reason or "speed_split_push"
+                        if not motion[j].boundary_reason or motion[j].boundary_reason == "comment_hint":
+                            motion[j].boundary_reason = "speed_split_push"
                         seq_indices.append(motion[j].index)
                         total_d += dj
                         v_last = vj

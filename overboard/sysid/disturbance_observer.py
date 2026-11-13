@@ -202,8 +202,8 @@ def zero_phase_butterworth_lpf(
     b, a = butterworth_2nd_order_coeffs(cutoff_hz=cutoff_hz, fs_hz=fs_hz)
     zi = _biquad_step_zi(b, a)
 
-    # Standard filtfilt padlen for 2nd-order filter is 3 * max(len(a), len(b)) - 3 = 6
-    padlen = min(6, n - 1)
+    # Standard scipy.signal.filtfilt padlen for 2nd-order filter is 3 * max(len(a), len(b)) = 9
+    padlen = min(9, n - 1)
     if padlen > 0:
         left_pad = 2.0 * x[0] - x[padlen:0:-1]
         right_pad = 2.0 * x[-1] - x[-2 : -padlen - 2 : -1]
@@ -330,12 +330,9 @@ def ingest_telemetry(
 
     # Normalize duty cycles if logged in percent [-100, 100] instead of [-1, 1]
     max_abs_duty = max(float(np.max(np.abs(duty_L))), float(np.max(np.abs(duty_R))))
-    if max_abs_duty > 1.05:
+    if max_abs_duty > 1.5:
         duty_L = np.clip(duty_L / 100.0, -1.0, 1.0)
         duty_R = np.clip(duty_R / 100.0, -1.0, 1.0)
-    else:
-        duty_L = np.clip(duty_L, -1.0, 1.0)
-        duty_R = np.clip(duty_R, -1.0, 1.0)
 
     v_meas = 0.5 * (v_L + v_R)
     omega_meas = np.radians(yaw_rate_deg_s)

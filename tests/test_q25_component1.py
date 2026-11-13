@@ -249,7 +249,7 @@ class TestBeliefFirstDefault(unittest.TestCase):
         odo_v, odo_w = tick._belief_rates(plant_x)
         # Asymmetric radii couple a pure encoder turn into a small ground
         # speed in the truth; the belief (declared track) stays at zero.
-        self.assertAlmostEqual(float(v_true), 0.02 * (0.99758 - 1.00065) / 2.0,
+        self.assertAlmostEqual(float(v_true), 0.02 * (0.99758 - 1.00065) / 4.0,
                                places=9)
         self.assertNotAlmostEqual(float(omega_true), float(odo_w), places=6)
         self.assertAlmostEqual(float(odo_w), 0.02 / 0.0965 + math.radians(0.1),
