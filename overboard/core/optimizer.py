@@ -1,6 +1,7 @@
+import math
 import threading
 import time
-from typing import List, Dict, Tuple, Any, Optional, Union, Sequence
+from typing import List, Dict, Tuple, Any, Optional, Union, Sequence, Callable
 import numpy as np
 import casadi as ca
 from overboard.models.robot_model import RobotConfig, DifferentialDriveModel, CG_HEIGHT_M, wheel_normal_forces, diff_drive_fk, diff_drive_wheel_forces
@@ -8,6 +9,10 @@ from overboard.models.robot_model import RobotConfig, DifferentialDriveModel, CG
 # The canonical guess styles live in the seed provider; re-export them here so
 # the optimizer and its callers keep one list.
 from overboard.core.frontier_seed import GUESS_STYLES
+from overboard.core.obstacle_sdf import (
+    resolve_segment_contact_masks,
+    scaled_obstacle_clearance,
+)
 
 # MUMPS inside CasADi/IPOPT is not re-entrant across OS threads on Windows;
 # serialize the C++ MUMPS call to guarantee thread-safe solves repository-wide.
@@ -37,6 +42,97 @@ def _waypoint_heading(waypoint):
     if isinstance(waypoint, dict):
         return waypoint.get("heading")
     return waypoint[2] if len(waypoint) > 2 else None
+
+
+def _normalize_waypoints_and_metadata(
+    waypoints: Sequence[Any],
+    waypoint_metadata: Optional[Sequence[Any]] = None,
+) -> Tuple[List[Tuple[float, float, Optional[float]]], List[Dict[str, Any]]]:
+    """Normalize waypoints into 3-tuples while preserving per-waypoint contact metadata."""
+    tuples: List[Tuple[float, float, Optional[float]]] = []
+    meta_list: List[Dict[str, Any]] = []
+    for i, wp in enumerate(waypoints):
+        if isinstance(wp, dict):
+            x_val = float(wp["x"])
+            y_val = float(wp["y"])
+            h_raw = wp.get("heading")
+            h_val = float(h_raw) if h_raw is not None else None
+            meta = dict(wp)
+        else:
+            x_val = float(wp[0])
+            y_val = float(wp[1])
+            h_raw = wp[2] if len(wp) > 2 else None
+            h_val = float(h_raw) if h_raw is not None else None
+            meta = {"x": x_val, "y": y_val, "heading": h_val}
+        if waypoint_metadata is not None and i < len(waypoint_metadata):
+            extra = waypoint_metadata[i]
+            if isinstance(extra, dict):
+                meta.update(extra)
+        meta.setdefault("x", x_val)
+        meta.setdefault("y", y_val)
+        meta.setdefault("heading", h_val)
+        tuples.append((x_val, y_val, h_val))
+        meta_list.append(meta)
+    return tuples, meta_list
+
+
+def _interval_interaction_loads(
+    waypoints: Sequence[Tuple[float, float, Optional[float]]],
+    segment_samples: Sequence[int],
+    sample_to_segment: np.ndarray,
+    waypoint_sample_indices: Sequence[int],
+    interaction_forces: Optional[Sequence[Dict[str, Any]]],
+    track_width: float,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, bool]:
+    """Map interaction-force zones onto collocation intervals as feedforward wheel loads."""
+    n_intervals = len(sample_to_segment)
+    fl_ff = np.zeros(n_intervals, dtype=float)
+    fr_ff = np.zeros(n_intervals, dtype=float)
+    fl_unc = np.zeros(n_intervals, dtype=float)
+    fr_unc = np.zeros(n_intervals, dtype=float)
+    if not interaction_forces or n_intervals == 0:
+        return fl_ff, fr_ff, fl_unc, fr_unc, False
+
+    wp_s = [0.0]
+    for i in range(len(waypoints) - 1):
+        seg_len = math.hypot(
+            float(waypoints[i + 1][0]) - float(waypoints[i][0]),
+            float(waypoints[i + 1][1]) - float(waypoints[i][1]),
+        )
+        wp_s.append(wp_s[-1] + seg_len)
+
+    tw = max(float(track_width), 1e-6)
+    has_active = False
+    for k in range(n_intervals):
+        seg_i = int(sample_to_segment[k])
+        local_k = k - int(waypoint_sample_indices[seg_i])
+        n_seg = max(int(segment_samples[seg_i]), 1)
+        u_mid = (local_k + 0.5) / n_seg
+        s_mid = wp_s[seg_i] + u_mid * (wp_s[seg_i + 1] - wp_s[seg_i])
+
+        for zone in interaction_forces:
+            if not isinstance(zone, dict):
+                continue
+            z_seg = zone.get("segment_index")
+            if z_seg is not None and int(z_seg) != seg_i:
+                continue
+            s_start = zone.get("s_start_m")
+            s_end = zone.get("s_end_m")
+            if s_start is not None and s_end is not None and float(s_end) > float(s_start):
+                if s_mid < float(s_start) - 1e-6 or s_mid > float(s_end) + 1e-6:
+                    continue
+            f_ext = float(zone.get("force_n", 0.0) or 0.0)
+            f_unc = abs(float(zone.get("force_uncertainty_n", 0.0) or 0.0))
+            d_arm = float(zone.get("moment_arm_m", 0.0) or 0.0)
+            if f_ext == 0.0 and f_unc == 0.0:
+                continue
+            has_active = True
+            fl_ff[k] += 0.5 * f_ext - (d_arm * f_ext) / tw
+            fr_ff[k] += 0.5 * f_ext + (d_arm * f_ext) / tw
+            fl_unc[k] += abs(0.5 - d_arm / tw) * f_unc
+            fr_unc[k] += abs(0.5 + d_arm / tw) * f_unc
+
+    return fl_ff, fr_ff, fl_unc, fr_unc, has_active
 
 
 def classify_solver_error(message: str) -> str:
@@ -156,6 +252,12 @@ class TrajectoryOptimizer:
         cost_metric: str = "jerk",
         epigraph_constraints: bool = False,
         sample_weights: Optional[Sequence[float]] = None,
+        progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+        obstacles: Optional[Any] = None,
+        avoid_obstacles: Optional[bool] = None,
+        allow_contact_obstacles: Optional[Sequence[str]] = None,
+        waypoint_metadata: Optional[Sequence[Dict[str, Any]]] = None,
+        interaction_forces: Optional[Sequence[Dict[str, Any]]] = None,
     ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
         """
         waypoints: list of (x, y, heading)
@@ -185,6 +287,9 @@ class TrajectoryOptimizer:
                     where stop=True and heading is not None (boundary stops)
                     into independent sub-missions and stitch solutions.
         """
+        waypoints, resolved_meta = _normalize_waypoints_and_metadata(
+            waypoints, waypoint_metadata
+        )
         num_segments = len(waypoints) - 1
 
         if stop_waypoint_indices is None:
@@ -204,6 +309,7 @@ class TrajectoryOptimizer:
                 start_i = splits[m]
                 end_i = splits[m + 1]
                 sub_wps = waypoints[start_i : end_i + 1]
+                sub_meta = resolved_meta[start_i : end_i + 1]
                 sub_stops = [idx - start_i for idx in stop_waypoint_indices if start_i <= idx <= end_i]
                 sub_events = {}
                 for idx, ev in waypoint_events.items():
@@ -216,6 +322,20 @@ class TrajectoryOptimizer:
                     sub_samples_alloc = list(num_samples_per_segment[start_i:end_i])
                 else:
                     sub_samples_alloc = num_samples_per_segment
+
+                sub_interactions = None
+                if interaction_forces:
+                    sub_interactions = []
+                    for zone in interaction_forces:
+                        if not isinstance(zone, dict):
+                            continue
+                        seg_idx = zone.get("segment_index")
+                        if seg_idx is None:
+                            sub_interactions.append(dict(zone))
+                        elif start_i <= int(seg_idx) < end_i:
+                            shifted = dict(zone)
+                            shifted["segment_index"] = int(seg_idx) - start_i
+                            sub_interactions.append(shifted)
 
                 best_sub_samples = None
                 best_sub_stats = None
@@ -243,6 +363,12 @@ class TrajectoryOptimizer:
                             force_weight=force_weight,
                             cost_metric=cost_metric,
                             epigraph_constraints=epigraph_constraints,
+                            progress_callback=progress_callback,
+                            obstacles=obstacles,
+                            avoid_obstacles=avoid_obstacles,
+                            allow_contact_obstacles=allow_contact_obstacles,
+                            waypoint_metadata=sub_meta,
+                            interaction_forces=sub_interactions,
                         )
                         if s_stats.get("converged", False):
                             best_sub_samples = s_samples
@@ -360,6 +486,12 @@ class TrajectoryOptimizer:
             cost_metric=cost_metric,
             epigraph_constraints=epigraph_constraints,
             sample_weights=sample_weights,
+            progress_callback=progress_callback,
+            obstacles=obstacles,
+            avoid_obstacles=avoid_obstacles,
+            allow_contact_obstacles=allow_contact_obstacles,
+            waypoint_metadata=resolved_meta,
+            interaction_forces=interaction_forces,
         )
 
         if not fast_polish:
@@ -487,6 +619,12 @@ class TrajectoryOptimizer:
         cost_metric: str = "jerk",
         epigraph_constraints: bool = False,
         sample_weights: Optional[Sequence[float]] = None,
+        progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+        obstacles: Optional[Any] = None,
+        avoid_obstacles: Optional[bool] = None,
+        allow_contact_obstacles: Optional[Sequence[str]] = None,
+        waypoint_metadata: Optional[Sequence[Dict[str, Any]]] = None,
+        interaction_forces: Optional[Sequence[Dict[str, Any]]] = None,
     ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
         """Build and solve the NLP for one candidate.
 
@@ -510,6 +648,9 @@ class TrajectoryOptimizer:
         benchmark before and after, and keep the objective last: it is the
         piece that reads the most from the others.
         """
+        waypoints, resolved_meta = _normalize_waypoints_and_metadata(
+            waypoints, waypoint_metadata
+        )
         num_segments = len(waypoints) - 1
         segment_samples = self.get_segment_sample_counts(
             waypoints, num_samples_per_segment, proportional=proportional_samples)
@@ -521,6 +662,32 @@ class TrajectoryOptimizer:
             stop_waypoint_indices = []
         if waypoint_events is None:
             waypoint_events = {}
+
+        # None (the API default) honours mission obstacles when present; the
+        # CLI always passes an explicit bool so --avoid-obstacles stays opt-in.
+        use_obstacles = (avoid_obstacles is not False) and bool(obstacles)
+        seg_active_obstacles = None
+        if use_obstacles:
+            seg_active_obstacles = resolve_segment_contact_masks(
+                num_segments=num_segments,
+                obstacles=obstacles,
+                allow_contact_obstacles=allow_contact_obstacles,
+                waypoints=resolved_meta,
+                interaction_forces=interaction_forces,
+            )
+            if not any(seg_active_obstacles):
+                use_obstacles = False
+
+        fl_ff_arr, fr_ff_arr, fl_unc_arr, fr_unc_arr, has_interaction = (
+            _interval_interaction_loads(
+                waypoints,
+                segment_samples,
+                sample_to_segment,
+                waypoint_sample_indices,
+                interaction_forces,
+                self.config.track_width,
+            )
+        )
 
         if sample_weights is not None:
             w_arr = np.asarray(sample_weights, dtype=float).reshape(-1)
@@ -543,6 +710,11 @@ class TrajectoryOptimizer:
 
         X = opti.variable(N, 5)
         f_bound_vec = opti.variable(N - 1) if epigraph_constraints else None
+        obstacle_slack = opti.variable(N) if use_obstacles else None
+        obstacle_slack_cost = 0
+        if obstacle_slack is not None:
+            opti.subject_to(obstacle_slack >= 0)
+            obstacle_slack_cost = 1000.0 * ca.sumsqr(obstacle_slack)
 
         def interval_dt(k):
             return dt[sample_to_segment[k]] if per_segment_dt else dt
@@ -694,6 +866,12 @@ class TrajectoryOptimizer:
             al = (vl[k + 1] - vl[k]) / dt_k
             ar = (vr[k + 1] - vr[k]) / dt_k
 
+            fl_ff_k = float(fl_ff_arr[k]) if has_interaction else 0.0
+            fr_ff_k = float(fr_ff_arr[k]) if has_interaction else 0.0
+            fl_u_k = float(fl_unc_arr[k]) if (has_interaction and apply_headroom) else 0.0
+            fr_u_k = float(fr_unc_arr[k]) if (has_interaction and apply_headroom) else 0.0
+            has_k_ff = (fl_ff_k != 0.0 or fr_ff_k != 0.0 or fl_u_k != 0.0 or fr_u_k != 0.0)
+
             if epigraph_constraints:
                 # Layer 1 Linear Epigraph Force Bounds:
                 # Replaces sqrt(f_total^2 + 1e-12) and sqrt(split^2 + 1e-12)
@@ -702,10 +880,18 @@ class TrajectoryOptimizer:
                 f_b = f_bound_vec[k]
                 f_half = 0.25 * self.config.mass * (al + ar)
                 split = epi_inertia * (ar - al) / (epi_tw ** 2)
-                opti.subject_to(f_b >= f_half + split)
-                opti.subject_to(f_b >= f_half - split)
-                opti.subject_to(f_b >= -f_half + split)
-                opti.subject_to(f_b >= -f_half - split)
+                if has_k_ff:
+                    f_l_expr = f_half - split + fl_ff_k
+                    f_r_expr = f_half + split + fr_ff_k
+                    opti.subject_to(f_b >= f_l_expr + fl_u_k)
+                    opti.subject_to(f_b >= -f_l_expr + fl_u_k)
+                    opti.subject_to(f_b >= f_r_expr + fr_u_k)
+                    opti.subject_to(f_b >= -f_r_expr + fr_u_k)
+                else:
+                    opti.subject_to(f_b >= f_half + split)
+                    opti.subject_to(f_b >= f_half - split)
+                    opti.subject_to(f_b >= -f_half + split)
+                    opti.subject_to(f_b >= -f_half - split)
 
                 # Bound the interval at both ends, as the plain branch does:
                 # the linear motor curve is tightest at the fastest wheel of
@@ -724,6 +910,21 @@ class TrajectoryOptimizer:
                 for normal in (nl_epi, nr_epi, nl_end, nr_end):
                     opti.subject_to(f_b <= epi_cof * normal)
                 f_traction_max = epi_cof * 0.5 * (ca.fmin(nl_epi, nl_end) + ca.fmin(nr_epi, nr_end))
+            elif has_k_ff:
+                ineff = max(self.config.uncertainties["inertia_kg_m2"]) if apply_headroom else self.config.inertia
+                tw_eff = min(self.config.uncertainties["track_width_range"]) if apply_headroom else self.config.track_width
+                fl_dyn, fr_dyn = diff_drive_wheel_forces(al, ar, self.config.mass, ineff, tw_eff)
+                fl_mag = ca.sqrt((fl_dyn + fl_ff_k) ** 2 + 1e-12) + fl_u_k
+                fr_mag = ca.sqrt((fr_dyn + fr_ff_k) ** 2 + 1e-12) + fr_u_k
+                opti.subject_to(fl_mag <= motor_limit(vl[k]))
+                opti.subject_to(fl_mag <= motor_limit(vl[k + 1]))
+                opti.subject_to(fr_mag <= motor_limit(vr[k]))
+                opti.subject_to(fr_mag <= motor_limit(vr[k + 1]))
+                trac_start = self.model.get_traction_limit_symbolic(vl[k], vr[k], apply_headroom)
+                trac_end = self.model.get_traction_limit_symbolic(vl[k + 1], vr[k + 1], apply_headroom)
+                opti.subject_to(fl_mag <= trac_start)
+                opti.subject_to(fr_mag <= trac_start)
+                f_traction_max = ca.fmin(trac_start, trac_end)
             else:
                 f_bound = self.model.get_max_wheel_force_symbolic(al, ar, apply_headroom)
 
@@ -753,6 +954,8 @@ class TrajectoryOptimizer:
 
             if force_weight > 0:
                 fl_k, fr_k = diff_drive_wheel_forces(al, ar, self.config.mass, self.config.inertia, self.config.track_width)
+                fl_k = fl_k + fl_ff_k
+                fr_k = fr_k + fr_ff_k
                 f_trac_ref = ca.fmax(f_traction_max, 1e-6)
                 force_cost += (
                     0.5 * ((fl_k / f_stall_ref) ** 2 + (fr_k / f_stall_ref) ** 2)
@@ -767,12 +970,14 @@ class TrajectoryOptimizer:
                 + eff_acc_w * smoothness_cost
                 + disc_w * discretization_cost
                 + force_weight * force_cost
+                + obstacle_slack_cost
             )
         else:
             opti.minimize(
                 time_cost
                 + accuracy_weight * smoothness_cost
                 + force_weight * force_cost
+                + obstacle_slack_cost
             )
 
         for i, wp in enumerate(waypoints):
@@ -781,6 +986,60 @@ class TrajectoryOptimizer:
             opti.subject_to(y[idx] == wp[1])
             if wp[2] is not None:
                 opti.subject_to(theta[idx] == wp[2])
+
+            meta = resolved_meta[i]
+            cm = str(meta.get("contact_mode", "") or "").strip().lower()
+            if cm.startswith("wall_align"):
+                v_tol = min(float(meta.get("wall_approach_speed_m_s", 0.08) or 0.08), 0.08)
+                ang_tol = math.radians(float(meta.get("wall_angle_tol_deg", 8.0) or 8.0))
+                v_idx = 0.5 * (vl[idx] + vr[idx])
+                opti.subject_to(v_idx >= -v_tol)
+                opti.subject_to(v_idx <= v_tol)
+                if idx > 0:
+                    v_prev = 0.5 * (vl[idx - 1] + vr[idx - 1])
+                    opti.subject_to(v_prev >= -v_tol)
+                    opti.subject_to(v_prev <= v_tol)
+                    if wp[2] is not None:
+                        th_ref = float(wp[2])
+                        opti.subject_to(theta[idx - 1] - th_ref >= -ang_tol)
+                        opti.subject_to(theta[idx - 1] - th_ref <= ang_tol)
+                    else:
+                        opti.subject_to(theta[idx] - theta[idx - 1] >= -ang_tol)
+                        opti.subject_to(theta[idx] - theta[idx - 1] <= ang_tol)
+                    if per_segment_dt and i > 0:
+                        dwell_min = float(meta.get("contact_dwell_s", 0.01) or 0.01)
+                        opti.subject_to(dt[i - 1] >= min(max(dwell_min, 0.005), 0.25))
+                    max_contact_f = float(meta.get("max_contact_force_n", 8.0) or 8.0)
+                    dt_prev = interval_dt(idx - 1)
+                    al_c = (vl[idx] - vl[idx - 1]) / dt_prev
+                    ar_c = (vr[idx] - vr[idx - 1]) / dt_prev
+                    fl_c, fr_c = diff_drive_wheel_forces(
+                        al_c, ar_c, self.config.mass, self.config.inertia, self.config.track_width
+                    )
+                    opti.subject_to(fl_c <= max_contact_f)
+                    opti.subject_to(fl_c >= -max_contact_f)
+                    opti.subject_to(fr_c <= max_contact_f)
+                    opti.subject_to(fr_c >= -max_contact_f)
+
+        if use_obstacles and seg_active_obstacles is not None and obstacle_slack is not None:
+            wp_idx_to_i = {sample_idx: wp_i for wp_i, sample_idx in enumerate(waypoint_sample_indices)}
+            for k in range(N):
+                if k in wp_idx_to_i:
+                    wp_i = wp_idx_to_i[k]
+                    if wp_i == 0:
+                        active_k = seg_active_obstacles[0]
+                    elif wp_i == num_segments:
+                        active_k = seg_active_obstacles[-1]
+                    else:
+                        prev_ids = {(o.id, o.name) for o in seg_active_obstacles[wp_i - 1]}
+                        active_k = [o for o in seg_active_obstacles[wp_i] if (o.id, o.name) in prev_ids]
+                else:
+                    active_k = seg_active_obstacles[int(sample_to_segment[k])]
+                for obs_spec in active_k:
+                    clearance = scaled_obstacle_clearance(
+                        x[k], y[k], obs_spec, self.config, method="lse"
+                    )
+                    opti.subject_to(clearance >= -obstacle_slack[k])
 
         opti.subject_to(vl[0] == 0)
         opti.subject_to(vr[0] == 0)
@@ -805,7 +1064,11 @@ class TrajectoryOptimizer:
         else:
             guess = self._build_initial_guess(
                 waypoints, segment_samples, N,
-                style=guess_style, stop_waypoint_indices=stop_waypoint_indices)
+                style=guess_style, stop_waypoint_indices=stop_waypoint_indices,
+                obstacles=(obstacles if use_obstacles else None),
+                allow_contact_obstacles=allow_contact_obstacles,
+                waypoint_metadata=resolved_meta,
+            )
         guess_dt = guess[:num_segments]
         if per_segment_dt:
             opti.set_initial(dt, guess_dt)
@@ -813,6 +1076,8 @@ class TrajectoryOptimizer:
             opti.set_initial(dt, float(np.mean(guess_dt)))
         guess_states = guess[num_segments:].reshape((N, 5))
         opti.set_initial(X, guess_states)
+        if obstacle_slack is not None:
+            opti.set_initial(obstacle_slack, 0.0)
         if epigraph_constraints and f_bound_vec is not None:
             guess_dt_per_sample = guess_dt[sample_to_segment] if per_segment_dt else np.full(N - 1, float(np.mean(guess_dt)))
             guess_dt_per_sample = np.maximum(guess_dt_per_sample, 1e-4)
@@ -886,12 +1151,26 @@ class TrajectoryOptimizer:
             s_opts.update(solver_options)
         opti.solver("ipopt", p_opts, s_opts)
 
-        if capture_iterations:
+        if capture_iterations or progress_callback is not None:
             # The cost at each IPOPT iterate, so the Convergence plot is a
             # curve and not two dots. Decimated: the log feeds a plot, and
             # every iterate of an iteration-budgeted solve is not needed.
+            # When progress_callback is set, throttled progress (every 5
+            # iterations or >= 100 ms) is also emitted (KI-060).
+            last_progress_emit = [0.0]
+
             def record_iteration(iteration):
-                if not iteration or iteration % 5:
+                # CasADi stops the solve when the callback returns a falsy
+                # value, so every path here returns True (KI-060).
+                if not iteration:
+                    return True
+                now = time.monotonic()
+                do_hist = bool(capture_iterations and (iteration % 5 == 0))
+                do_prog = bool(
+                    progress_callback is not None
+                    and ((iteration % 5 == 0) or (now - last_progress_emit[0] >= 0.1))
+                )
+                if not do_hist and not do_prog:
                     return
                 try:
                     if per_segment_dt:
@@ -902,14 +1181,35 @@ class TrajectoryOptimizer:
                     cost = self._compute_cost(
                         np.concatenate([dt_val, states]), N, segment_samples,
                         accuracy_weight, waypoints, force_weight=force_weight)
-                except Exception:
-                    # A plot is not worth losing the solve.
-                    return
-                self.iteration_history.append({
-                    "iteration": len(self.iteration_history),
-                    "cost": float(cost),
-                    "phase": "ipopt",
-                })
+                except Exception:  # noqa: BLE001 - diagnostics must never lose the solve
+                    # A plot or progress line is not worth losing the solve.
+                    return True
+                if do_hist:
+                    self.iteration_history.append({
+                        "iteration": len(self.iteration_history),
+                        "cost": float(cost),
+                        "phase": "ipopt",
+                    })
+                if do_prog:
+                    last_progress_emit[0] = now
+                    # No opti.stats() here: querying stats from inside the
+                    # iteration callback trips a CasADi assertion
+                    # (return_success(accept_limit)) and kills the solve.
+                    # inf_pr/inf_du ride along on the final callback instead.
+                    inf_pr = None
+                    inf_du = None
+                    try:
+                        progress_callback({
+                            "iter": int(iteration),
+                            "cost": float(cost),
+                            "inf_pr": inf_pr,
+                            "inf_du": inf_du,
+                            "stage_label": stage_label,
+                            "done": False,
+                        })
+                    except Exception:  # noqa: BLE001 - progress must never break the solve
+                        pass
+                return True
             try:
                 opti.callback(record_iteration)
             except Exception:
@@ -949,6 +1249,22 @@ class TrajectoryOptimizer:
             stats["segment_dt"] = dt_val.tolist()
             stats["segment_samples"] = [int(s) for s in segment_samples]
             stats["converged"] = True
+            if progress_callback is not None:
+                try:
+                    it_stats = (stats.get("iterations") or {}) if isinstance(stats, dict) else {}
+                    inf_pr = float(it_stats["inf_pr"][-1]) if it_stats.get("inf_pr") else 0.0
+                    inf_du = float(it_stats["inf_du"][-1]) if it_stats.get("inf_du") else 0.0
+                    progress_callback({
+                        "iter": int(stats.get("iter_count", 0) or 0),
+                        "cost": float(total_time),
+                        "inf_pr": inf_pr,
+                        "inf_du": inf_du,
+                        "stage_label": stage_label,
+                        "converged": True,
+                        "done": True,
+                    })
+                except Exception:  # noqa: BLE001 - progress must never break the solve
+                    pass
             
             return self.format_output(params, N, segment_samples, waypoint_events), stats
         except Exception as e:
@@ -1055,7 +1371,17 @@ class TrajectoryOptimizer:
         
         return time_cost + accuracy_weight * smoothness_cost + force_weight * force_cost
 
-    def _build_initial_guess(self, waypoints: List[Tuple[float, float, Optional[float]]], num_samples_per_segment: Union[int, Sequence[int]], N: int, style: str = "baseline", stop_waypoint_indices: Optional[List[int]] = None) -> np.ndarray:
+    def _build_initial_guess(
+        self,
+        waypoints: List[Tuple[float, float, Optional[float]]],
+        num_samples_per_segment: Union[int, Sequence[int]],
+        N: int,
+        style: str = "baseline",
+        stop_waypoint_indices: Optional[List[int]] = None,
+        obstacles: Optional[Any] = None,
+        allow_contact_obstacles: Optional[Sequence[str]] = None,
+        waypoint_metadata: Optional[Sequence[Dict[str, Any]]] = None,
+    ) -> np.ndarray:
         if style not in GUESS_STYLES:
             raise ValueError(f"Unknown guess_style {style!r}; expected one of {GUESS_STYLES}")
 
@@ -1066,6 +1392,9 @@ class TrajectoryOptimizer:
             robot_config=self.config,
             stop_waypoint_indices=stop_waypoint_indices,
             style=style,
+            obstacles=obstacles,
+            allow_contact_obstacles=allow_contact_obstacles,
+            waypoint_metadata=waypoint_metadata,
         )
 
     @staticmethod

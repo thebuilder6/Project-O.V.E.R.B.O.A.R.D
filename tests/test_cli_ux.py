@@ -64,7 +64,7 @@ class TestCliBasics(unittest.TestCase):
     def test_help_lists_the_user_facing_flags(self):
         result = self._invoke(["--help"])
         self.assertEqual(result.exit_code, 0)
-        for flag in ("--gui", "--doctor", "--preset", "--candidates", "--polish"):
+        for flag in ("--gui", "--doctor", "--preset", "--candidates"):
             self.assertIn(flag, result.output)
 
     def test_the_propagation_flag_is_offered(self):
@@ -1678,7 +1678,7 @@ class TestCandidateComparison(unittest.TestCase):
         import overboard.main as main
 
         class Ctx:
-            polish = False
+            pass
 
         specs = [
             {"accuracy_weight": 0.001, "guess_style": "frontier_sprint"},
@@ -1746,7 +1746,7 @@ class TestStudioEntryPoints(unittest.TestCase):
         self.assertTrue(options["fast_polish"])
         self.assertEqual(options["sysid_fit"], "fit.json")
         self.assertTrue(options["auto_mesh"])
-        self.assertFalse(options["polish"])
+        self.assertNotIn("polish", options)
 
     def _studio_options_for(self, argv):
         seen = {}
@@ -1765,7 +1765,7 @@ class TestStudioEntryPoints(unittest.TestCase):
     def test_the_studio_keeps_the_automatic_mesh_by_default(self):
         options = self._studio_options_for(["--gui"])
         self.assertTrue(options["auto_mesh"])
-        self.assertFalse(options["polish"])
+        self.assertNotIn("polish", options)
 
     def test_a_preset_is_the_same_run_in_the_studio(self):
         """A preset's own sample count reaches the solve, not the mesh."""
@@ -1784,11 +1784,11 @@ class TestDeprecatedCliFlags(unittest.TestCase):
         self.runner = CliRunner()
 
     def test_the_dead_legacy_flags_are_gone(self):
-        """Purged flags are rejected as unknown options."""
+        """Purged flags are rejected as unknown options (including --polish per Q16)."""
         for flag in ("--simple", "--sweep", "--uniform-dt", "--per-segment-dt",
-                     "--surrogate-polish", "--pyramid", "--pyramid-candidates",
-                     "--h-adaptive", "--unified", "--no-unified",
-                     "--self-consistent", "--no-self-consistent",
+                     "--surrogate-polish", "--polish", "--pyramid",
+                     "--pyramid-candidates", "--h-adaptive", "--unified",
+                     "--no-unified", "--self-consistent", "--no-self-consistent",
                      "--recombine-segments", "--memetic-evolution",
                      "--generations", "--population-size",
                      "--envelope-from-field"):
@@ -1801,7 +1801,7 @@ class TestDeprecatedCliFlags(unittest.TestCase):
         result = self.runner.invoke(self.main.main, ["--help"])
         self.assertEqual(result.exit_code, 0)
         self.assertIn("--candidates", result.output)
-        self.assertIn("--polish", result.output)
+        self.assertNotIn("--polish", result.output)
         self.assertIn("--gui", result.output)
 
 

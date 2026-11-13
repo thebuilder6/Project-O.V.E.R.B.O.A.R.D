@@ -5,6 +5,7 @@ Generates time-optimal trajectories for LEGO differential-drive robots.
 """
 
 import importlib.util
+import inspect
 import json
 import math
 import os
@@ -26,6 +27,7 @@ import numpy as np
 from overboard.paths import EXAMPLES_DIR, FROZEN, HUB_MISSION_MODULE, HUB_RUNNER
 from overboard.models.robot_model import RobotConfig
 from overboard.core.optimizer import TrajectoryOptimizer
+from overboard.core.progress import PROGRESS_MARKER, ProgressTracker
 from overboard.verification.validator import (
     validate_samples,
     check_final_waypoint,
@@ -181,7 +183,15 @@ def _solve_candidate_worker(payload):
     because the solver runs in *this* worker, and the caller has no other
     handle on it.
     """
-    robot_cfg, wps, solve_kwargs = payload
+    robot_cfg, wps, raw_kwargs = payload
+    solve_kwargs = dict(raw_kwargs)
+    progress_meta = solve_kwargs.pop("_progress_meta", None)
+    worker_tracker = ProgressTracker.from_worker_meta(progress_meta)
+    if worker_tracker is not None:
+        cand_idx = int((progress_meta or {}).get("candidate_index", 1) or 1)
+        solve_kwargs["progress_callback"] = (
+            lambda info, idx=cand_idx: worker_tracker.emit_solver_iteration(idx, info)
+        )
     try:
         optimizer = TrajectoryOptimizer(robot_cfg)
         samples, stats = optimizer.solve(wps, **solve_kwargs)
@@ -219,7 +229,17 @@ def _solve_candidates(payloads, workers, quiet, parallel, local_optimizer=None):
             # convergence capture stays available.
             results = []
             histories = []
-            for robot_cfg, wps, solve_kwargs in payloads:
+            is_stock = type(local_optimizer).__module__ == "overboard.core.optimizer"
+            for robot_cfg, wps, raw_kwargs in payloads:
+                solve_kwargs = dict(raw_kwargs)
+                progress_meta = solve_kwargs.pop("_progress_meta", None)
+                if is_stock and progress_meta is not None:
+                    local_tracker = ProgressTracker.from_worker_meta(progress_meta)
+                    if local_tracker is not None:
+                        cand_idx = int(progress_meta.get("candidate_index", 1) or 1)
+                        solve_kwargs["progress_callback"] = (
+                            lambda info, idx=cand_idx, tr=local_tracker: tr.emit_solver_iteration(idx, info)
+                        )
                 try:
                     before = len(getattr(local_optimizer, "iteration_history", []))
                     samples, stats = local_optimizer.solve(wps, **solve_kwargs)
@@ -285,8 +305,13 @@ class _SolveContext:
     workers: int
     no_parallel: bool
     planner: Any
-    polish: bool
     optimizer: Any
+    progress_tracker: Any = None
+    obstacles: Any = None
+    avoid_obstacles: bool = False
+    allow_contact_obstacles: Any = None
+    waypoint_metadata: Any = None
+    interaction_forces: Any = None
 
     def may_run_parallel(self, payload_count):
         """True when the candidates may be solved in worker processes.
@@ -302,7 +327,8 @@ class _SolveContext:
 def _solve_payloads(specs, ctx):
     """The solve payloads for a set of candidates."""
     payloads = []
-    for spec in specs:
+    tracker = getattr(ctx, "progress_tracker", None)
+    for idx, spec in enumerate(specs, start=1):
         solve_kwargs = dict(
             num_samples_per_segment=ctx.samples,
             accuracy_weight=spec["accuracy_weight"],
@@ -325,6 +351,19 @@ def _solve_payloads(specs, ctx):
             solve_kwargs["epigraph_constraints"] = spec["epigraph_constraints"]
         if ctx.fast_polish:
             solve_kwargs["fast_polish"] = True
+        # Always explicit: the optimizer treats None as "honour obstacles
+        # when present", so omitting the flag would silently enable it.
+        solve_kwargs["avoid_obstacles"] = bool(ctx.avoid_obstacles)
+        if ctx.obstacles:
+            solve_kwargs["obstacles"] = ctx.obstacles
+        if ctx.allow_contact_obstacles is not None:
+            solve_kwargs["allow_contact_obstacles"] = ctx.allow_contact_obstacles
+        if ctx.waypoint_metadata:
+            solve_kwargs["waypoint_metadata"] = ctx.waypoint_metadata
+        if ctx.interaction_forces:
+            solve_kwargs["interaction_forces"] = ctx.interaction_forces
+        if tracker is not None and tracker.enabled:
+            solve_kwargs["_progress_meta"] = tracker.worker_meta(idx)
         payloads.append((ctx.robot_cfg, ctx.waypoints, solve_kwargs))
     return payloads
 
@@ -333,12 +372,19 @@ def _dispatch_solve(specs, ctx):
     """Solve one set of candidates with the one engine there is.
 
     The candidates are solved by the CasADi optimizer, in worker processes
-    when there is more than one of them. The reachability check and the
-    optional gradient polish stay in this process, where the JAX stack is
-    warm.
+    when there is more than one of them. The reachability check stays in
+    this process, where the JAX stack is warm.
     """
     payloads = _solve_payloads(specs, ctx)
     parallel = ctx.may_run_parallel(len(payloads))
+    tracker = getattr(ctx, "progress_tracker", None)
+    if tracker is not None:
+        tracker.emit(
+            "solve",
+            stage_fraction=0.0,
+            candidate_index=1,
+            detail=f"Solving {len(payloads)} candidate(s) with CasADi/IPOPT...",
+        )
     if not ctx.quiet and len(payloads) > 1:
         click.echo(f"Solving {len(payloads)} candidates "
                    f"({'in parallel' if parallel else 'sequentially'})...")
@@ -829,7 +875,7 @@ def _emit_validation_report(attempts, selected_index, propagation=None,
     again (Q3's step 1, Q10's step 1).
 
     Every candidate also carries the **model** that produced its numbers: the
-    propagation ("plant" or "tick") and the inclusion functions it used. The
+    propagation ("plant", "tick" or "pybricks_1d") and the inclusion functions it used. The
     envelope is the width of a reachability tube, and the tube is a property
     of the propagation, so a number whose model is not stated cannot be
     compared with a number from another run (KI-049).
@@ -854,6 +900,8 @@ def _emit_validation_report(attempts, selected_index, propagation=None,
             # without it.
             "propagation": attempt.get("propagation", propagation),
             "inclusion": attempt.get("inclusion", {}),
+            # Wall-alignment datums that contracted this candidate's tube.
+            "wall_projections": list(attempt.get("wall_projections") or []),
             "tracking_cm": _finite(attempt.get("tracking_m", 0.0) * 100.0),
             "max_excess_cm": _finite(excess * 100.0),
             "peak_jerk_m_s3": _finite(attempt.get("peak_jerk_m_s3")),
@@ -1044,7 +1092,7 @@ def _apply_preset(ctx, preset, values):
 def _studio_options(samples, accuracy_weight, candidates, validate,
                     export_format, controller_dt, fast_polish, sysid_fit=None,
                     hub_conn=None, hub_name=None, propagation="plant",
-                    auto_mesh=True, polish=False):
+                    auto_mesh=True, avoid_obstacles=False):
     """The options the studio starts with, so a run in the studio is the same run."""
     return {
         "samples": samples,
@@ -1055,8 +1103,8 @@ def _studio_options(samples, accuracy_weight, candidates, validate,
         "export_format": export_format,
         "controller_dt": controller_dt,
         "fast_polish": fast_polish,
+        "avoid_obstacles": bool(avoid_obstacles),
         "propagation": propagation,
-        "polish": polish,
         "sysid_fit": sysid_fit,
         "hub_conn": hub_conn,
         "hub_name": hub_name,
@@ -1177,14 +1225,16 @@ def _parse_mission_scoring(raw, path):
     return scoring
 
 
-def _load_waypoints(path, with_scoring=False):
+def _load_waypoints(path, with_scoring=False, with_mission_meta=False):
     """Load a waypoint file.
 
     Returns (waypoints, events, thresholds, stop_indices). A plain JSON list
     is still a valid mission; the object form
     ``{"waypoints": [...], "scoring": {...}}`` also carries the timing budget
     the decision score needs, and ``with_scoring=True`` returns it as a fifth
-    element (a dict, possibly empty).
+    element (a dict, possibly empty). ``with_mission_meta=True`` appends a
+    mission metadata dict holding obstacles, contact waivers, interaction
+    forces, and per-waypoint metadata.
     """
     try:
         with open(path, "r", encoding="utf-8") as handle:
@@ -1198,6 +1248,9 @@ def _load_waypoints(path, with_scoring=False):
         )
 
     mission_scoring = {}
+    mission_obstacles = None
+    mission_allow_contact = None
+    mission_interaction_forces = None
     if isinstance(data, dict):
         if "waypoints" not in data:
             raise click.ClickException(
@@ -1205,6 +1258,20 @@ def _load_waypoints(path, with_scoring=False):
                 "object with a 'waypoints' list (and optional 'scoring')."
             )
         mission_scoring = _parse_mission_scoring(data.get("scoring"), path)
+        if "obstacles" in data and data["obstacles"] is not None:
+            if not isinstance(data["obstacles"], list):
+                raise click.ClickException(
+                    f"Mission '{path}': 'obstacles' must be a list."
+                )
+            mission_obstacles = data["obstacles"]
+        if "allow_contact_obstacles" in data:
+            mission_allow_contact = data["allow_contact_obstacles"]
+        if "interaction_forces" in data and data["interaction_forces"] is not None:
+            if not isinstance(data["interaction_forces"], list):
+                raise click.ClickException(
+                    f"Mission '{path}': 'interaction_forces' must be a list."
+                )
+            mission_interaction_forces = data["interaction_forces"]
         data = data["waypoints"]
 
     if not isinstance(data, list):
@@ -1220,6 +1287,7 @@ def _load_waypoints(path, with_scoring=False):
     events = {}
     thresholds = {}
     stop_indices = []
+    waypoint_metadata = []
     for index, item in enumerate(data):
         if isinstance(item, dict):
             if "x" not in item or "y" not in item:
@@ -1232,6 +1300,31 @@ def _load_waypoints(path, with_scoring=False):
             if heading is not None:
                 heading = _number(heading, "heading", index, path)
             wps.append((x, y, heading))
+            wp_meta = {
+                "x": x,
+                "y": y,
+                "heading": heading,
+                "stop": bool(item.get("stop")),
+            }
+            if "contact_mode" in item and item["contact_mode"] is not None:
+                mode_val = item["contact_mode"]
+                if not isinstance(mode_val, str) or not mode_val.strip():
+                    raise click.ClickException(
+                        f"Waypoint {index} in '{path}': 'contact_mode' must be a non-empty string."
+                    )
+                wp_meta["contact_mode"] = mode_val.strip()
+            if "allow_contact_obstacles" in item and item["allow_contact_obstacles"] is not None:
+                wp_meta["allow_contact_obstacles"] = item["allow_contact_obstacles"]
+            for wall_key in (
+                "wall_normal_rad",
+                "wall_datum_coord",
+                "wall_heading_rad",
+                "eps_mech_m",
+                "eps_theta_rad",
+            ):
+                if wall_key in item and item[wall_key] is not None:
+                    wp_meta[wall_key] = _number(item[wall_key], wall_key, index, path)
+            waypoint_metadata.append(wp_meta)
             if "event" in item:
                 name = item["event"]
                 if not isinstance(name, str) or not name.strip():
@@ -1261,11 +1354,27 @@ def _load_waypoints(path, with_scoring=False):
             if heading is not None:
                 heading = _number(heading, "heading", index, path)
             wps.append((x, y, heading))
+            waypoint_metadata.append({
+                "x": x,
+                "y": y,
+                "heading": heading,
+                "stop": False,
+            })
         else:
             raise click.ClickException(
                 f"Waypoint {index} in '{path}': expected an object or a [x, y] list, "
                 f"got {type(item).__name__}."
             )
+    mission_meta = {
+        "obstacles": mission_obstacles,
+        "allow_contact_obstacles": mission_allow_contact,
+        "interaction_forces": mission_interaction_forces,
+        "waypoint_metadata": waypoint_metadata,
+    }
+    if with_scoring and with_mission_meta:
+        return wps, events, thresholds, stop_indices, mission_scoring, mission_meta
+    if with_mission_meta:
+        return wps, events, thresholds, stop_indices, mission_meta
     if with_scoring:
         return wps, events, thresholds, stop_indices, mission_scoring
     return wps, events, thresholds, stop_indices
@@ -1436,6 +1545,9 @@ class _ScoreContext:
     jerk_max_m_s3: float = DEFAULT_JERK_MAX_M_S3
     scoring_profile: str = DEFAULT_SCORING_PROFILE
     accept_score: Any = None
+    progress_tracker: Any = None
+    interaction_forces: Any = None
+    waypoints_meta: Any = None
 
 
 def _record_candidate(spec, solve_result, cand_idx, batch_len, histories, *,
@@ -1453,6 +1565,8 @@ def _record_candidate(spec, solve_result, cand_idx, batch_len, histories, *,
     samples_data, stats = solve_result
     return {
         "samples": samples_data, "stats": stats,
+        "candidate_index": cand_idx + 1,
+        "candidate_total": batch_len,
         "cost": stats.get('final_cost', float('inf')),
         "ok": False, "violation": float("inf"),
         "accuracy_only_failure": False,
@@ -1540,6 +1654,18 @@ def _score_attempt(attempt_record, ctx):
     field_clearances = _field_clearances(ctx.field, ctx.robot_cfg, samples_data)
     field_limits = _field_limits(field_clearances)
     field_obstacles = _field_obstacles(ctx.field, ctx.robot_cfg, samples_data)
+    tracker = getattr(ctx, "progress_tracker", None)
+    cand_idx = int(attempt_record.get("candidate_index", 1) or 1)
+    if tracker is not None:
+        tracker.emit(
+            "audit_cpu",
+            stage_fraction=0.5,
+            candidate_index=cand_idx,
+            detail=(
+                f"Running RK4 forward-integration and force/slip CPU audit "
+                f"(candidate {cand_idx}/{tracker.candidate_total})..."
+            ),
+        )
 
     try:
         immrax_val = _immrax_validator(ctx)
@@ -1554,9 +1680,52 @@ def _score_attempt(attempt_record, ctx):
 
         if not ctx.quiet:
             click.echo("  Running the Immrax robustness check...")
+
+        def _on_immrax_progress(info):
+            if tracker is None or not isinstance(info, dict):
+                return
+            extra = {}
+            if "tick" in info:
+                extra["tick"] = info["tick"]
+            if "total_ticks" in info:
+                extra["total_ticks"] = info["total_ticks"]
+            tracker.emit(
+                "reachability_immrax",
+                substage=info.get("substage"),
+                stage_fraction=float(info.get("stage_fraction", 0.5) or 0.5),
+                candidate_index=cand_idx,
+                detail=str(info.get("detail") or "Running Immrax reachability check..."),
+                extra=extra or None,
+            )
+
+        val_kwargs = {}
+        try:
+            sig = inspect.signature(immrax_val.validate_trajectory)
+            params = sig.parameters
+            has_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+            if tracker is not None and ("progress_callback" in params or has_var_kw):
+                val_kwargs["progress_callback"] = _on_immrax_progress
+            if ctx.interaction_forces and ("interaction_forces" in params or has_var_kw):
+                val_kwargs["interaction_forces"] = ctx.interaction_forces
+            if ctx.waypoints_meta and ("waypoints" in params or has_var_kw):
+                val_kwargs["waypoints"] = ctx.waypoints_meta
+        except (TypeError, ValueError):
+            pass
+
         immrax_report = immrax_val.validate_trajectory(
             samples_data, cof_range, torque_range, backlash_range,
-            track_width_range, wheel_radius_range, inertia_range)
+            track_width_range, wheel_radius_range, inertia_range,
+            **val_kwargs)
+        if tracker is not None:
+            tracker.emit(
+                "reachability_immrax",
+                substage="clearance_audit",
+                stage_fraction=1.0,
+                candidate_index=cand_idx,
+                detail="Checking field obstacle clearance...",
+            )
     except Exception as e:
         if not ctx.quiet:
             click.echo(f"  ERROR: Immrax validation failed: {e}")
@@ -1688,6 +1857,10 @@ def _score_attempt(attempt_record, ctx):
         immrax_report.get("propagation", ctx.propagation))
     attempt_record["inclusion"] = dict(
         immrax_report.get("inclusion", {}) or {})
+    # Wall-alignment datums that contracted the tube, so the gate's
+    # contraction stays visible in the report (KI-020 remains open).
+    attempt_record["wall_projections"] = list(
+        immrax_report["reachability"].get("wall_projections") or [])
     attempt_record["tracking_m"] = float(immrax_report.get("max_tracking_error_m", 0.0))
     attempt_record["heading_rad"] = float(immrax_report.get("max_heading_error_rad", 0.0))
     attempt_record["ok"] = (attempt_record["converged"] and not failed_threshold
@@ -1940,6 +2113,42 @@ def _score_attempt(attempt_record, ctx):
     return not ctx.validate
 
 
+def _annotate_sample_metadata(samples_data, stats, solve_ctx):
+    """Attach segment_index and waypoint contact/wall metadata onto samples."""
+    if not samples_data:
+        return
+    waypoint_meta = getattr(solve_ctx, "waypoint_metadata", None) or []
+    bounds = _waypoint_boundaries((stats or {}).get("segment_samples"))
+    if len(bounds) > 1:
+        for seg_idx in range(len(bounds) - 1):
+            start = bounds[seg_idx]
+            end = min(bounds[seg_idx + 1], len(samples_data))
+            for sample_idx in range(start, end):
+                sample = samples_data[sample_idx]
+                if isinstance(sample, dict) and "segment_index" not in sample:
+                    sample["segment_index"] = seg_idx
+            if seg_idx + 1 < len(waypoint_meta) and end > start:
+                wp_meta = waypoint_meta[seg_idx + 1] or {}
+                arrival_sample = samples_data[end - 1]
+                if isinstance(arrival_sample, dict):
+                    cm = wp_meta.get("contact_mode")
+                    if cm and "contact_mode" not in arrival_sample:
+                        arrival_sample["contact_mode"] = cm
+                    for wall_key in (
+                        "wall_normal_rad",
+                        "wall_datum_coord",
+                        "wall_heading_rad",
+                        "eps_mech_m",
+                        "eps_theta_rad",
+                    ):
+                        if wall_key in wp_meta and wall_key not in arrival_sample:
+                            arrival_sample[wall_key] = wp_meta[wall_key]
+    if waypoint_meta and isinstance(samples_data[0], dict):
+        wp0 = waypoint_meta[0] or {}
+        if wp0.get("contact_mode") and "contact_mode" not in samples_data[0]:
+            samples_data[0]["contact_mode"] = wp0["contact_mode"]
+
+
 def _run_candidates(specs_to_solve, solve_ctx, score_ctx, *,
                      accuracy_weight, use_validation, quiet, progress=None,
                      early_stop=True):
@@ -1957,12 +2166,19 @@ def _run_candidates(specs_to_solve, solve_ctx, score_ctx, *,
     attempts = []
     batch = list(specs_to_solve)
     solved, histories = _dispatch_solve(batch, solve_ctx)
-    if solve_ctx.polish:
-        solved = _polish_candidates(solved, solve_ctx)
+    tracker = getattr(solve_ctx, "progress_tracker", None)
 
     for cand_idx, (spec, solve_result) in enumerate(zip(batch, solved)):
+        _annotate_sample_metadata(solve_result[0], solve_result[1], solve_ctx)
         attempts.append(_record_candidate(
             spec, solve_result, cand_idx, len(batch), histories, quiet=quiet))
+        if tracker is not None:
+            tracker.emit(
+                "solve",
+                stage_fraction=1.0,
+                candidate_index=cand_idx + 1,
+                detail=f"Solved candidate {cand_idx + 1}/{len(batch)} ({spec['guess_style']})",
+            )
         if progress is not None:
             progress(attempts)
 
@@ -1990,35 +2206,6 @@ def _run_candidates(specs_to_solve, solve_ctx, score_ctx, *,
         if progress is not None:
             progress(attempts)
     return attempts
-
-
-def _polish_candidates(solved, ctx):
-    """The optional post-solve gradient polish, in this process.
-
-    The polish needs the JAX stack, and the stack is warm here: the
-    candidates were solved in worker processes, but the reachability check
-    and the polish stay in this one.
-    """
-    polished = []
-    for samples, stats in solved:
-        if not samples or not stats.get("converged", False):
-            polished.append((samples, stats))
-            continue
-        if not ctx.quiet:
-            click.echo("  Polishing the plan with the reachability gradient...")
-        try:
-            new_samples, new_stats = ctx.planner.gradient_polish(
-                samples, stats, ctx.waypoints,
-                stop_indices=ctx.stop_indices,
-                waypoint_events=ctx.events,
-            )
-        except Exception as exc:  # a failed polish is not a failed plan
-            if not ctx.quiet:
-                click.echo(f"  Polish skipped: {exc}")
-            polished.append((samples, stats))
-            continue
-        polished.append((new_samples, new_stats))
-    return polished
 
 
 def _choose_attempt(all_attempts, *, validate, quiet, samples, pick=None,
@@ -2314,10 +2501,9 @@ def _render(output, samples_data, wps, optimizer, all_attempts, selected_index, 
                    'IPOPT iterations; this gives it an iteration budget and finishes from that point '
                    'with a cold pass. Missions that solve inside the budget return the same '
                    'trajectory as before.')
-@click.option('--polish', is_flag=True,
-              help='Optional post-solve gradient polish: the reachability rollout is '
-                   'differentiated, and the plan is re-solved with the samples the '
-                   'gradient points at weighted (requires JAX; off by default).')
+@click.option('--avoid-obstacles', is_flag=True,
+              help='Enable signed-distance obstacle avoidance constraints in the optimizer '
+                   '(honouring mission obstacles and allow_contact_obstacles / wall_align waivers).')
 
 # --- Export & Validation ---
 @click.option('--validate/--no-validate', default=False,
@@ -2403,7 +2589,7 @@ def _render(output, samples_data, wps, optimizer, all_attempts, selected_index, 
               help='Export this candidate instead of the fastest one that passed. It has to '
                    'have passed every gate: the rule is not suspended, it is overridden by a '
                    'human who has seen the comparison. Needs --validate.')
-@click.option('--propagation', type=click.Choice(['plant', 'tick'], case_sensitive=False),
+@click.option('--propagation', type=click.Choice(['plant', 'tick', 'pybricks_1d'], case_sensitive=False),
               default='plant',
               help='Which reachability propagation the envelope gate uses. "plant" is '
                    'the default: the plant is embedded and propagated, and the '
@@ -2412,7 +2598,9 @@ def _render(output, samples_data, wps, optimizer, all_attempts, selected_index, 
                    'one control tick of the closed loop - controller, pose estimate and '
                    'delayed command inside the map - and propagates that, so the '
                    'feedback contracts the tube the way the robot\'s does. It needs a '
-                   'Jacobian inclusion and costs 7-10x the validation time. The '
+                   'Jacobian inclusion and costs 7-10x the validation time. "pybricks_1d" '
+                   'propagates decoupled dual-1D linear/angular Pybricks DriveBase '
+                   'closed-loop dynamics with heading-coupled 2D projection. The '
                    'propagation in force is reported with every candidate.')
 @click.option('--benchmark', is_flag=True,
               help='Collect comprehensive benchmarking data for whitepaper.')
@@ -2448,7 +2636,8 @@ def _render(output, samples_data, wps, optimizer, all_attempts, selected_index, 
 def main(ctx, config, waypoints, output, gui, gui_port, doctor, preset,
          samples, accuracy_weight, force_weight, candidates, pick_candidate,
          stop_waypoints, events,
-         no_parallel, workers, fast_polish, polish, validate, best_effort,
+         no_parallel, workers, fast_polish, avoid_obstacles,
+         validate, best_effort,
          envelope_limit, envelope_limit_per_metre, field_clearance,
          target_time, max_time, jerk_target, jerk_max,
          scoring_profile, accept_score,
@@ -2470,8 +2659,6 @@ def main(ctx, config, waypoints, output, gui, gui_port, doctor, preset,
     """
     if quiet and verbose:
         raise click.ClickException("--quiet and --verbose cannot be combined.")
-    if polish and not HAS_JAX:
-        raise click.ClickException(f"--polish needs JAX and Immrax. {JAX_HINT}")
 
     if doctor:
         from overboard.diagnostics import run_doctor
@@ -2516,6 +2703,7 @@ def main(ctx, config, waypoints, output, gui, gui_port, doctor, preset,
             "--push-hub needs --validate: only a trajectory that passed the "
             "validator - or one accepted by --accept-score - may drive the hub.")
     scoring_profile = (scoring_profile or DEFAULT_SCORING_PROFILE).lower()
+    propagation = (propagation or "plant").lower()
 
     if gui:
         if plot or animate:
@@ -2535,7 +2723,7 @@ def main(ctx, config, waypoints, output, gui, gui_port, doctor, preset,
                                            controller_dt, fast_polish, sysid_fit,
                                            hub_conn, hub_name, propagation,
                                            auto_mesh=not samples_set and preset is None,
-                                           polish=polish))
+                                           avoid_obstacles=avoid_obstacles))
         return
 
     config_data, robot_cfg = _load_config(config)
@@ -2672,8 +2860,14 @@ def main(ctx, config, waypoints, output, gui, gui_port, doctor, preset,
                    "(CasADi/IPOPT backend)")
     optimizer = TrajectoryOptimizer(robot_cfg)
 
-    (wps, waypoint_events, waypoint_thresholds, json_stop_indices,
-     mission_scoring) = _load_waypoints(waypoints, with_scoring=True)
+    mission_meta = {}
+    if "with_mission_meta" in inspect.signature(_load_waypoints).parameters:
+        (wps, waypoint_events, waypoint_thresholds, json_stop_indices,
+         mission_scoring, mission_meta) = _load_waypoints(
+            waypoints, with_scoring=True, with_mission_meta=True)
+    else:
+        (wps, waypoint_events, waypoint_thresholds, json_stop_indices,
+         mission_scoring) = _load_waypoints(waypoints, with_scoring=True)
     stop_indices = _parse_stop_waypoints(stop_waypoints, len(wps))
     waypoint_events.update(_parse_events(events, len(wps)))
 
@@ -2777,6 +2971,19 @@ def main(ctx, config, waypoints, output, gui, gui_port, doctor, preset,
     if not use_validation:
         specs_to_solve = specs_to_solve[:1]
 
+    progress_tracker = ProgressTracker(
+        candidate_total=len(specs_to_solve),
+        job_id=os.environ.get("OVERBOARD_JOB_ID"),
+        enabled=not quiet,
+        emit_fn=click.echo,
+    )
+    progress_tracker.emit(
+        "seeding",
+        stage_fraction=1.0,
+        candidate_index=1,
+        detail=f"Prepared {len(specs_to_solve)} frontier candidate seed(s) (samples={samples})",
+    )
+
     solve_ctx = _SolveContext(
         robot_cfg=robot_cfg,
         waypoints=wps,
@@ -2791,8 +2998,13 @@ def main(ctx, config, waypoints, output, gui, gui_port, doctor, preset,
         workers=workers,
         no_parallel=no_parallel,
         planner=planner,
-        polish=polish,
         optimizer=optimizer,
+        progress_tracker=progress_tracker,
+        obstacles=mission_meta.get("obstacles"),
+        avoid_obstacles=bool(avoid_obstacles),
+        allow_contact_obstacles=mission_meta.get("allow_contact_obstacles"),
+        waypoint_metadata=mission_meta.get("waypoint_metadata"),
+        interaction_forces=mission_meta.get("interaction_forces"),
     )
 
     score_ctx = _ScoreContext(
@@ -2815,6 +3027,9 @@ def main(ctx, config, waypoints, output, gui, gui_port, doctor, preset,
         jerk_max_m_s3=scoring["jerk_max_m_s3"],
         scoring_profile=scoring_profile,
         accept_score=accept_score,
+        progress_tracker=progress_tracker,
+        interaction_forces=mission_meta.get("interaction_forces"),
+        waypoints_meta=mission_meta.get("waypoint_metadata"),
     )
     all_attempts = _run_candidates(
         specs_to_solve, solve_ctx, score_ctx,
@@ -2826,6 +3041,13 @@ def main(ctx, config, waypoints, output, gui, gui_port, doctor, preset,
         # scored: a slower plan can outscore a faster one, and a skipped
         # candidate has no score to win with.
         early_stop=False)
+
+    progress_tracker.emit(
+        "scoring",
+        stage_fraction=1.0,
+        candidate_index=max(1, len(all_attempts)),
+        detail="Computing decision score and evaluating export gate...",
+    )
 
     try:
         (samples_data, stats, attempt_passed, best_reasons, selected_tube,

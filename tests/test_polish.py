@@ -1,15 +1,13 @@
 """
-Tests for the planner's candidate set and the optional gradient polish.
+Tests for the planner's candidate set, compiled reachability engine, and gates.
 
-The 5-Layer Surrogate-to-Truth pipeline is gone. What it had that was worth
-keeping is here: the compiled reachability engine (float64, and in parity
-with the validator), and the differentiable polish that uses it. The
-planner owns both now.
+The 5-Layer Surrogate-to-Truth pipeline and the post-solve gradient polish
+(Q16) are gone. The compiled reachability engine (float64, in parity with
+the validator) and the unified planner gate evaluation stay here.
 """
 
 import json
 import unittest
-from unittest.mock import patch
 
 import jax
 import jax.numpy as jnp
@@ -131,139 +129,6 @@ class TestReachabilityEngine(unittest.TestCase):
         self.assertEqual(batch["max_envelope_radius_m"].shape, (2,))
 
 
-class TestGradientPolish(unittest.TestCase):
-    """The polish: the reachability says which samples to fix, and they are fixed."""
-
-    @classmethod
-    def setUpClass(cls):
-        with open("examples/fll_choreo.json", "r", encoding="utf-8") as handle:
-            cls.config = RobotConfig(json.load(handle))
-        cls.planner = UnifiedPathEngine(cls.config)
-
-    def _plan(self):
-        wps = [(0.0, 0.0, 0.0), (0.3, 0.10, 0.25), (0.6, 0.20, 0.0)]
-        samples, stats = self.planner.optimizer.solve(
-            wps, num_samples_per_segment=6, verbose=False,
-            per_segment_dt=True, cost_metric="discretization",
-            epigraph_constraints=True)
-        return wps, samples, stats
-
-    def _key(self, samples, stats):
-        """The pair the polish compares on: tracking error, then the tube."""
-        num_segments = len(stats["segment_samples"])
-        sample_to_segment = list(
-            np.repeat(np.arange(num_segments), stats["segment_samples"]))
-        states, dts = _extract_state_and_dt_arrays(
-            samples, num_segments, stats["segment_samples"])
-        report = self.planner._ensure_validator().evaluate_states(
-            states, dts, sample_to_segment)
-        return (float(report["max_tracking_error_m"]),
-                float(report["max_envelope_radius_m"]))
-
-    def test_the_polish_never_makes_the_plan_worse(self):
-        wps, samples, stats = self._plan()
-
-        polished, polished_stats = self.planner.gradient_polish(
-            samples, stats, wps, max_rounds=1)
-
-        self.assertTrue(polished)
-        self.assertIn("polish", polished_stats)
-        self.assertLessEqual(self._key(polished, polished_stats),
-                             self._key(samples, stats))
-
-    def test_the_polish_never_makes_the_plan_slower(self):
-        """A time-optimal planner must not trade time for a smaller tube."""
-        wps, samples, stats = self._plan()
-
-        polished, _ = self.planner.gradient_polish(
-            samples, stats, wps, max_rounds=1)
-
-        self.assertLessEqual(float(polished[-1]["t"]),
-                             float(samples[-1]["t"]) + 1e-9)
-
-    def test_a_plan_that_does_not_converge_is_left_alone(self):
-        wps, samples, stats = self._plan()
-        stats = dict(stats, converged=False)
-
-        polished, polished_stats = self.planner.gradient_polish(
-            samples, stats, wps)
-
-        self.assertEqual(polished, samples)
-        self.assertEqual(polished_stats, stats)
-
-
-class TestCandidatePolish(unittest.TestCase):
-    """The engine's own entry point: the polish on a candidate result."""
-
-    @classmethod
-    def setUpClass(cls):
-        with open("examples/fll_choreo.json", "r", encoding="utf-8") as handle:
-            cls.config = RobotConfig(json.load(handle))
-        cls.planner = UnifiedPathEngine(cls.config)
-
-    def _candidate(self):
-        wps = [(0.0, 0.0, 0.0), (0.3, 0.10, 0.25), (0.6, 0.20, 0.0)]
-        seg_samples = [6, 6]
-        seed = self.planner.generate_seed(wps, seg_samples, "sprint")
-        candidate = self.planner.solve_candidate(
-            waypoints=wps, seg_samples=seg_samples, name="sprint",
-            guess=seed, stop_indices=[], accuracy_weight=0.002)
-        self.assertIsNotNone(candidate)
-        return wps, seg_samples, candidate
-
-    def test_the_polish_never_makes_the_candidate_slower(self):
-        wps, seg_samples, candidate = self._candidate()
-
-        polished = self.planner.polish_candidate_sensitivities(
-            candidate, wps, seg_samples, [])
-
-        self.assertLessEqual(polished.duration_s, candidate.duration_s + 1e-9)
-        if polished is not candidate:
-            self.assertLessEqual(polished.tracking_error_cm,
-                                 candidate.tracking_error_cm)
-            self.assertLessEqual(polished.envelope_radius_cm,
-                                 candidate.envelope_radius_cm)
-
-    def test_the_polish_keeps_the_candidate_when_it_cannot_help(self):
-        """A candidate that does not converge is left alone."""
-        wps, seg_samples, candidate = self._candidate()
-        candidate.stats = dict(candidate.stats, converged=False)
-
-        polished = self.planner.polish_candidate_sensitivities(
-            candidate, wps, seg_samples, [])
-
-        self.assertIs(polished, candidate)
-
-    def _plan_with_gate(self, tracking_gate_m):
-        """Run plan() and record whether it asked for a polish.
-
-        The polish itself is stubbed: this test is about *when* the engine
-        asks for it, and the real pass costs a compiled rollout and a solve.
-        """
-        wps = [(0.0, 0.0, 0.0), (0.3, 0.10, 0.25), (0.6, 0.20, 0.0)]
-        planner = UnifiedPathEngine(self.config, tracking_gate_m=tracking_gate_m)
-        calls = []
-
-        def spy(candidate, *args, **kwargs):
-            calls.append(candidate)
-            return candidate
-
-        planner.polish_candidate_sensitivities = spy
-        planner.plan(waypoints=wps, mesh_samples=[6, 6], verbose=False)
-        return calls
-
-    def test_a_champion_near_the_gate_is_polished(self):
-        """The engine self-heals a plan that rides close to the gate."""
-        # A tight gate puts the champion next to it, so the pass runs.
-        calls = self._plan_with_gate(tracking_gate_m=0.0005)
-        self.assertTrue(calls, "the champion near the gate was not polished")
-
-    def test_a_champion_inside_the_gate_is_left_alone(self):
-        """A plan with room to spare does not pay for a polish."""
-        calls = self._plan_with_gate(tracking_gate_m=0.5)
-        self.assertFalse(calls, "a plan inside the gate was polished anyway")
-
-
 class _StubEngine:
     """A reachability engine that reports the numbers it is given.
 
@@ -281,22 +146,9 @@ class _StubEngine:
     def evaluate_states(self, states, dts, sample_to_segment):
         return self._report
 
-    def sample_sensitivities(self, states, dts, sample_to_segment,
-                             tracking_gate_m, envelope_gate_m):
-        """No gradient and no excess error, so every weight stays at one."""
-        zeros = np.zeros((len(states), 5), dtype=np.float64)
-        report = dict(self._report,
-                      tracking_errors=np.zeros(len(states) - 1))
-        return report, zeros, zeros
-
 
 class TestPlanGates(unittest.TestCase):
-    """A plan is judged by one rule, whether it was solved or polished.
-
-    A solved candidate and a polished one used to apply the gates
-    separately, and only the solved one refused a rollout that diverged.
-    Both now take the verdict from ``UnifiedPathEngine._evaluate``.
-    """
+    """A plan is judged by one rule in ``UnifiedPathEngine._evaluate``."""
 
     # One straight segment: three samples, one second end to end.
     SAMPLES = [
@@ -352,35 +204,3 @@ class TestPlanGates(unittest.TestCase):
         self.assertIn(evaluation.tracking_cm, (float("inf"),))
         self.assertIn(evaluation.envelope_cm, (float("inf"),))
         self.assertEqual(evaluation.score, float("inf"))
-
-    def test_a_diverged_polish_is_not_certified(self):
-        """The polish path used to certify a plan whose rollout diverged."""
-        wps = [(0.0, 0.0, 0.0), (0.3, 0.10, 0.25), (0.6, 0.20, 0.0)]
-        seg_samples = [6, 6]
-        seed = self.planner.generate_seed(wps, seg_samples, "sprint")
-        candidate = self.planner.solve_candidate(
-            waypoints=wps, seg_samples=seg_samples, name="sprint",
-            guess=seed, stop_indices=[], accuracy_weight=0.002)
-        self.assertIsNotNone(candidate)
-
-        # The re-solve comes back with the same plan, and the second rollout
-        # diverges while reporting numbers that beat the candidate's and sit
-        # inside both gates. The old polish kept that plan and certified it.
-        tracking_m = min(0.004, candidate.tracking_error_cm / 200.0)
-        envelope_m = min(0.010, candidate.envelope_radius_cm / 200.0)
-        self.assertLessEqual(tracking_m, 0.005)
-        self.assertLessEqual(envelope_m, 0.020)
-        stub = _StubEngine(tracking_m, envelope_m, diverged=True)
-
-        def replan(*args, **kwargs):
-            """The re-solve hands the same plan back."""
-            return candidate.samples, {"converged": True, "iter_count": 0}
-
-        with patch.object(self.planner, "_ensure_validator", lambda: stub), \
-                patch.object(self.planner, "_replan", replan):
-            polished = self.planner.polish_candidate_sensitivities(
-                candidate, wps, seg_samples, [])
-
-        self.assertIsNot(polished, candidate)
-        self.assertFalse(polished.passed_gates)
-

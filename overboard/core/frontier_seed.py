@@ -17,10 +17,16 @@ from __future__ import annotations
 import math
 import sys
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
+from overboard.core.obstacle_sdf import (
+    DEFAULT_LSE_ALPHA,
+    detour_segment_samples_outside_obstacles,
+    resolve_segment_contact_masks,
+    route_waypoints_around_obstacles,
+)
 from overboard.models.drivetrain_physics import (
     CG_HEIGHT_M,
     angle_diff,
@@ -164,6 +170,10 @@ def _compute_segment_durations(
 def _build_baseline_seed(
     waypoints: List[Tuple[float, float, Optional[float]]],
     seg_samples: Sequence[int],
+    obstacles: Optional[Any] = None,
+    robot_config: Optional[RobotConfig] = None,
+    allow_contact_obstacles: Optional[Iterable[str]] = None,
+    waypoint_metadata: Optional[Sequence[Any]] = None,
 ) -> np.ndarray:
     """Exact vectorized reproduction of the legacy chord-lookahead baseline seed."""
     num_segments = len(waypoints) - 1
@@ -222,6 +232,28 @@ def _build_baseline_seed(
         states[k_start : k_start + count, 2] = th
         # vl and vr remain strictly 0.0
 
+    if obstacles is not None:
+        seg_active = resolve_segment_contact_masks(
+            num_segments,
+            obstacles,
+            allow_contact_obstacles=allow_contact_obstacles,
+            waypoints=waypoint_metadata,
+        )
+        for i in range(num_segments):
+            if not seg_active[i]:
+                continue
+            k0 = wp_indices[i]
+            k1 = wp_indices[i + 1] + 1
+            dx_seg, dy_seg = detour_segment_samples_outside_obstacles(
+                states[k0:k1, 0],
+                states[k0:k1, 1],
+                seg_active[i],
+                robot_config=robot_config or 0.0,
+                alpha=DEFAULT_LSE_ALPHA,
+            )
+            states[k0:k1, 0] = dx_seg
+            states[k0:k1, 1] = dy_seg
+
     return np.concatenate([initial_dts, states.ravel()])
 
 
@@ -236,9 +268,17 @@ def generate_frontier_seed(
     stop_waypoint_indices: Optional[List[int]] = None,
     style: str = "sprint",
     a_max: Optional[float] = None,
+    obstacles: Optional[Any] = None,
+    allow_contact_obstacles: Optional[Iterable[str]] = None,
+    waypoint_metadata: Optional[Sequence[Any]] = None,
 ) -> np.ndarray:
     """
     Generate an analytical initial guess vector for TrajectoryOptimizer in < 1 ms.
+
+    When `obstacles` is provided, intermediate collocation samples on each segment
+    are detoured outside the active obstacles' expanded convex hulls (respecting
+    `allow_contact_obstacles` and per-waypoint contact deconfliction masks) before
+    computing tangent headings, curvature, and Pontryagin velocity profiles.
 
     Returns:
       1D numpy array: [initial_dts (S,), states (N*5,)] matching TrajectoryOptimizer format.
@@ -262,7 +302,14 @@ def generate_frontier_seed(
         clean_style = clean_style.replace("frontier_", "")
 
     if clean_style == "baseline":
-        return _build_baseline_seed(waypoints, seg_samples)
+        return _build_baseline_seed(
+            waypoints,
+            seg_samples,
+            obstacles=obstacles,
+            robot_config=robot_config,
+            allow_contact_obstacles=allow_contact_obstacles,
+            waypoint_metadata=waypoint_metadata,
+        )
 
     params = STYLE_TABLE.get(clean_style, DEFAULT_STYLE_PARAMS)
 
@@ -363,6 +410,31 @@ def generate_frontier_seed(
     # Pin exact coordinates at waypoint sample boundaries
     points_x[wp_indices] = pts[:, 0]
     points_y[wp_indices] = pts[:, 1]
+    if obstacles is not None:
+        seg_active = resolve_segment_contact_masks(
+            num_segments,
+            obstacles,
+            allow_contact_obstacles=allow_contact_obstacles,
+            waypoints=waypoint_metadata,
+        )
+        for i in range(num_segments):
+            if not seg_active[i]:
+                continue
+            k0 = wp_indices[i]
+            k1 = wp_indices[i + 1] + 1
+            dx_seg, dy_seg = detour_segment_samples_outside_obstacles(
+                points_x[k0:k1],
+                points_y[k0:k1],
+                seg_active[i],
+                robot_config=robot_config,
+                alpha=DEFAULT_LSE_ALPHA,
+                prefer_side=params.apex_sign,
+            )
+            points_x[k0:k1] = dx_seg
+            points_y[k0:k1] = dy_seg
+        # Re-pin exact waypoint sample boundaries
+        points_x[wp_indices] = pts[:, 0]
+        points_y[wp_indices] = pts[:, 1]
     pinned_headings = [float(w[2]) if len(w) > 2 and w[2] is not None else None for w in waypoints]
     pinned_mask = np.array([h is not None for h in pinned_headings], dtype=bool)
     if np.any(pinned_mask):

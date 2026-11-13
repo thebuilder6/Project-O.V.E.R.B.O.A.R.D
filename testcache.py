@@ -20,6 +20,8 @@ The rules that keep the cache honest:
   - Only a test that PASSED is skipped. A failure always runs again.
   - A test that wrote a file inside the repository is never skipped, because
     another test may read what it wrote.
+  - Reads, writes and directory listings inside `.agents/` and `.opencode/`
+    are ignored, as those directories hold only agent metadata.
   - The cache is a disposable JSON file in the repository root.
     `python run_tests.py --clear-cache` throws it away and
     `python run_tests.py --no-cache` ignores it and runs everything.
@@ -48,11 +50,15 @@ REPO_ROOT = Path(__file__).resolve().parent
 CACHE_PATH = REPO_ROOT / ".test_cache.json"
 SCHEMA = 1
 
+# Agent metadata directories whose state files change continuously during
+# agentic runs and never hold testable project code or test fixtures.
+_AGENT_IGNORED_DIRS = frozenset({".agents", ".opencode"})
+
 # Directories that hold no project code.
 _IGNORED_DIRS = {
     ".git", ".venv", "venv", "__pycache__", "node_modules", ".pytest_cache",
     ".mypy_cache", "mats", "random_suite", "benchmarks", "output", ".roo",
-}
+} | _AGENT_IGNORED_DIRS
 
 # The runner and the cache itself are a dependency of every test: a change in
 # either can change what a test does.
@@ -69,6 +75,13 @@ _INSTALLED = None
 _MODULES = None
 
 
+def _is_ignored_agent_path(rel):
+    """True when `rel` sits inside an agent metadata directory."""
+    if not rel or rel == ".":
+        return False
+    return any(part in _AGENT_IGNORED_DIRS for part in rel.split("/"))
+
+
 def _rel(path):
     """The path relative to the repository root, or None when it is outside."""
     try:
@@ -81,6 +94,7 @@ def _rel(path):
     # the test a writer - and an uncacheable one.
     if raw.lower() == os.devnull.lower():
         return None
+    repo_root = REPO_ROOT.resolve()
     candidates = [Path(raw)]
     if not Path(raw).is_absolute():
         # A relative path is read from the working directory, which is the
@@ -93,9 +107,12 @@ def _rel(path):
         except (TypeError, ValueError, OSError):
             continue
         try:
-            return resolved.relative_to(REPO_ROOT).as_posix()
+            rel = resolved.relative_to(repo_root).as_posix()
         except ValueError:
             continue
+        if _is_ignored_agent_path(rel):
+            return None
+        return rel
     return None
 
 
@@ -446,18 +463,24 @@ class Cache:
     def _dir_hash(self, path):
         """The hash of a directory's listing.
 
-        The cache file itself is not part of it: writing the cache must not
-        change the fingerprint of the tree it describes.
+        The cache file itself and agent metadata directories are not part of
+        it: writing the cache or agent state must not change the fingerprint of
+        the tree it describes.
         """
         try:
             mine = self.path.resolve()
         except OSError:
             mine = None
         try:
+            is_repo_root = path.resolve() == REPO_ROOT.resolve()
+        except OSError:
+            is_repo_root = False
+        try:
             entries = sorted(
                 f"{entry.name}:{entry.stat().st_size}"
                 for entry in os.scandir(path)
-                if mine is None or Path(entry.path).resolve() != mine)
+                if (mine is None or Path(entry.path).resolve() != mine)
+                and not (is_repo_root and entry.name in _AGENT_IGNORED_DIRS))
         except OSError:
             return None
         digest = hashlib.sha256()
@@ -543,7 +566,8 @@ class Cache:
         self.modules()
         deps |= self.closure([self._by_path.get(rel) for rel in watch.scripts])
         deps |= set(_ALWAYS_DEPS)
-        return {rel for rel in deps if (REPO_ROOT / rel).exists()}
+        return {rel for rel in deps
+                if not _is_ignored_agent_path(rel) and (REPO_ROOT / rel).exists()}
 
     def record(self, test_id, deps, status, duration, writes=False):
         """Store the fingerprint of a test that just ran."""

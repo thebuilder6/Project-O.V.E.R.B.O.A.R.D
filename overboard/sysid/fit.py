@@ -41,7 +41,7 @@ import sys
 
 import numpy as np
 
-from overboard.sysid import sheet_form
+from overboard.sysid import corner_box, sheet_form
 
 
 # ---------------------------------------------------------------------------
@@ -138,6 +138,12 @@ def parse_session(text):
             continue
 
         if current is None:
+            continue
+
+        if line.startswith("CONTACT_READOUT,"):
+            parsed_contact = corner_box.parse_contact_line(line)
+            if parsed_contact is not None:
+                current["contact_readout"] = parsed_contact
             continue
 
         if header is None:
@@ -1192,6 +1198,406 @@ def _fit_odometry(runs, poses, distance_scale_default=1.0, wall_distance_m=None)
     slip = []
     for name, repeat, odometry_distance, measured_distance in brake_pairs:
         expected = odometry_distance * distance_scale
+        return float(np.max([fit[key] for fit in fits]))
+
+    gains = [fit["gain"] for fit in fits]
+    step_se = [fit["gain_se"] for fit in fits if fit.get("gain_se") is not None]
+    # One value per repeat, so the between-repeat spread is the honest
+    # uncertainty. The steps inside a repeat are sequential and correlated,
+    # so their spread is only the within-run precision.
+    def per_repeat(key):
+        return [(fit.get("repeat", 0), fit[key]) for fit in fits]
+
+    summary = {
+        "calibrated": True,
+        "n_steps": len(fits),
+        "n_runs": len({fit.get("repeat", 0) for fit in fits}),
+        "gain": median("gain"),
+        "gain_min": minimum("gain"),
+        "gain_max": maximum("gain"),
+        "gain_std": float(np.std(gains)),
+        # How well one step determines the gain. The steps inside a run are
+        # sequential, so this is not a standard error over them.
+        "gain_se_step": (float(np.median(step_se)) if step_se else None),
+        "tau_s": median("tau_s"),
+        "tau_min": minimum("tau_s"),
+        "tau_max": maximum("tau_s"),
+        "delay_s": median("delay_s"),
+        "delay_min": minimum("delay_s"),
+        "delay_max": maximum("delay_s"),
+        "accel_limit": median("accel_limit"),
+        "rmse": median("rmse"),
+    }
+    for key, name in (("gain", "gain"), ("tau_s", "tau_s"),
+                      ("delay_s", "delay_s")):
+        stats = _between_runs(per_repeat(key))
+        summary[f"{name}_between_runs"] = stats
+        ci = stats.get("ci95")
+        if not ci:
+            continue
+        low, high = float(ci[0]), float(ci[1])
+        # The raw interval is what the t-multiplier really said. The
+        # reported one is clamped so it can be loaded: a gain band that is
+        # not positive is refused by the loader, and a negative time
+        # constant is not a time constant.
+        floor = _MIN_GAIN_BOUND if name == "gain" else 0.0
+        summary[f"{name}_ci95"] = [max(low, floor), high]
+        summary[f"{name}_ci95_raw"] = [low, high]
+    return summary
+
+
+
+# ---------------------------------------------------------------------------
+# Measured outputs from raw encoder / gyro rows
+# ---------------------------------------------------------------------------
+
+def _straight_measured(run, wheel_radius_m):
+    left = _column(run, "l_deg")
+    right = _column(run, "r_deg")
+    times = _column(run, "t_ms")
+    if left is None or right is None or times is None:
+        return None, None
+    if times.size < 2:
+        # A gradient needs two points, and a run that short says nothing.
+        return None, None
+    times = times / 1000.0
+    average_angle = 0.5 * (left + right) * np.pi / 180.0
+    speed = np.gradient(average_angle, times) * wheel_radius_m
+    return times, speed
+
+
+def _turn_measured(run):
+    gyro_z = _column(run, "gyro_z_rad_s")
+    times = _column(run, "t_ms")
+    if gyro_z is None or times is None:
+        return None, None
+    if times.size < 2:
+        return None, None
+    # Pybricks turn rate is positive clockwise; IMU z is positive CCW.
+    return times / 1000.0, -gyro_z
+
+
+def _add_measured_outputs(runs, wheel_radius_m):
+    for run in runs:
+        if "t_ms" not in run["columns"]:
+            continue
+        if "v_meas_m_s" not in run["columns"]:
+            times, speed = _straight_measured(run, wheel_radius_m)
+            if times is not None:
+                run["v_meas_m_s"] = speed
+        if "w_meas_rad_s" not in run["columns"]:
+            times, turn_rate = _turn_measured(run)
+            if times is not None:
+                run["w_meas_rad_s"] = turn_rate
+
+
+def _measured_column(run, name):
+    if name in run and run[name] is not None:
+        return run[name]
+    return _column(run, name)
+
+
+def _run_repeat(run):
+    """The repeat number of a run. A session without the line is repeat 0."""
+    try:
+        return int(run["meta"].get("repeat", 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _step_fits_measured(runs, prefixes, command_column, measured_key,
+                        command_scale=1.0, command_threshold=0.005):
+    fits = []
+    for run in runs:
+        if not any(run["name"].startswith(prefix) for prefix in prefixes):
+            continue
+        times = _column(run, "t_ms")
+        command = _column(run, command_column)
+        measured = _measured_column(run, measured_key)
+        if times is None or command is None or measured is None:
+            continue
+
+        times = times / 1000.0
+        command = command * command_scale
+        for start, end in _find_steps(times, command, command_threshold):
+            segment_command = float(np.median(command[start:end]))
+            if not np.isfinite(segment_command):
+                # A step whose command is not finite is a bad step, not a
+                # step: fitting it would put a NaN into the whole fit.
+                continue
+            if abs(segment_command) < command_threshold:
+                continue
+            if times[end - 1] - times[start] < 0.30:
+                continue
+            if not np.all(np.isfinite(measured[start:end])):
+                # Same for the measurement: a bad sample is not data.
+                continue
+            fit = _fit_first_order(
+                times[start:end],
+                measured[start:end],
+                segment_command,
+            )
+            if fit is None:
+                continue
+            fit["run"] = run["name"]
+            fit["command"] = segment_command
+            # The repeat the run belongs to, so the fit can tell the
+            # between-run spread from the within-run one.
+            fit["repeat"] = _run_repeat(run)
+            # Where the step lives in the run's data, for the body-parameter
+            # derivation that reuses the same windows. The fit dicts are
+            # never serialized -- only _summary products are -- so these
+            # private keys stay in memory.
+            fit["_run"] = run
+            fit["_span"] = (start, end)
+            fits.append(fit)
+    return fits
+
+
+# ---------------------------------------------------------------------------
+# Chirp validation
+# ---------------------------------------------------------------------------
+
+def _simulate_first_order(times, command, gain, tau_s, delay_s):
+    delayed = np.interp(times - delay_s, times, command, left=command[0])
+    model = np.empty_like(delayed)
+    model[0] = 0.0
+    for i in range(1, len(times)):
+        dt = times[i] - times[i - 1]
+        alpha = 1.0 - np.exp(-dt / tau_s)
+        model[i] = model[i - 1] + alpha * (gain * delayed[i - 1] - model[i - 1])
+    return model
+
+
+def _chirp_nrmse(runs, names, command_column, measured_key,
+                 command_scale, summary):
+    if not summary.get("calibrated"):
+        return None
+
+    errors = []
+    for run in runs:
+        if run["name"] not in names:
+            continue
+        times = _column(run, "t_ms")
+        command = _column(run, command_column)
+        measured = _measured_column(run, measured_key)
+        if times is None or command is None or measured is None:
+            continue
+        times = times / 1000.0
+        command = command * command_scale
+        model = _simulate_first_order(
+            times, command, summary["gain"], summary["tau_s"], summary["delay_s"]
+        )
+        span = float(np.max(measured) - np.min(measured))
+        if span < 1e-6:
+            continue
+        errors.append(float(np.sqrt(np.mean((measured - model) ** 2)) / span))
+    return float(np.median(errors)) if errors else None
+
+
+# ---------------------------------------------------------------------------
+# Backlash / low-speed gain
+# ---------------------------------------------------------------------------
+
+def _static_summary(runs):
+    for run in runs:
+        if run["name"] != "static":
+            continue
+        gyro_z = _column(run, "gyro_z_deg_s")
+        ax = _column(run, "ax_mm_s2")
+        ay = _column(run, "ay_mm_s2")
+        if gyro_z is None:
+            return {"calibrated": False}
+        return {
+            "calibrated": True,
+            "gyro_z_bias_deg_s": float(np.mean(gyro_z)),
+            "gyro_z_std_deg_s": float(np.std(gyro_z)),
+            "ax_bias_m_s2": float(np.mean(ax) / 1000.0) if ax is not None else None,
+            "ay_bias_m_s2": float(np.mean(ay) / 1000.0) if ay is not None else None,
+        }
+    return {"calibrated": False}
+
+
+def _reverse_delay(run, measured_key, threshold=0.01):
+    times = _column(run, "t_ms")
+    command = _column(run, "v_cmd_mm_s")
+    measured = _measured_column(run, measured_key)
+    if times is None or command is None or measured is None:
+        return None
+
+    times = times / 1000.0
+    command = command / 1000.0
+    signs = np.sign(command)
+    delays = []
+
+    for index in np.where(np.diff(signs) != 0)[0]:
+        target = signs[index + 1]
+        if target == 0.0:
+            continue
+        for probe in range(index + 1, len(measured)):
+            if np.sign(measured[probe]) == target and abs(measured[probe]) > threshold:
+                delays.append(float(times[probe] - times[index]))
+                break
+
+    return float(np.median(delays)) if delays else None
+
+
+# ---------------------------------------------------------------------------
+# Odometry and slip from measured poses
+# ---------------------------------------------------------------------------
+
+def _pose_distance(pose):
+    return float(np.hypot(pose["x_m"], pose["y_m"]))
+
+
+def _wall_homing_scale(run, wall_distance_m):
+    """The distance scale from a run that drove into a wall.
+
+    The wall is the reference: the robot was a known distance from it and
+    the odometry says how far it thinks it went. The ratio is the same
+    distance scale the tape gives, but the reference does not move and
+    nobody has to read it, so the run can be repeated unattended.
+
+    Two things are checked. The robot has to have actually reached the
+    wall: the last row that was still commanded has to show the wheels
+    barely turning, and a run that times out against nothing is rejected.
+    And the approach has to be roughly square: a robot that meets the wall
+    at an angle travels a little further, so the estimate is wrong by the
+    cosine of that angle, which is second order and therefore small.
+    """
+    if not wall_distance_m or wall_distance_m <= 0:
+        return None
+    commands = _column(run, "v_cmd_mm_s")
+    speeds = _column(run, "db_v_mm_s")
+    distances = _column(run, "db_d_mm")
+    if commands is None or speeds is None or distances is None:
+        return None
+    if commands.size == 0 or speeds.size == 0 or distances.size == 0:
+        return None
+
+    command = float(np.max(np.abs(commands)))
+    if command < 1e-6:
+        return None
+
+    # The last row that was still commanded. The settle row the collector
+    # writes after the robot stops has the command at zero, so the final
+    # row says nothing about whether the robot was blocked.
+    commanded = np.nonzero(np.abs(commands) > 1e-6)[0]
+    if commanded.size == 0:
+        return None
+    last = int(commanded[-1])
+    if abs(float(speeds[last])) > 0.2 * command:
+        # Still moving when the run ended: the robot never reached the wall.
+        return None
+
+    odometry_m = float(distances[-1]) / 1000.0
+    if odometry_m <= 1e-6:
+        return None
+    return float(wall_distance_m) / odometry_m
+
+
+def _fit_odometry(runs, poses, distance_scale_default=1.0, wall_distance_m=None):
+    distance_candidates = []
+    heading_candidates = []
+    brake_pairs = []
+    homing_candidates = []
+
+    for run in runs:
+        run_id = run["meta"].get("run_id")
+        if run_id is None:
+            continue
+
+        # The wall homing run needs no measured pose: the wall is the
+        # reference, so it is handled before the pose lookup.
+        if run["name"] == "wall_homing":
+            ratio = _wall_homing_scale(run, wall_distance_m)
+            if ratio is not None:
+                homing_candidates.append((_run_repeat(run), ratio))
+            continue
+
+        entries = poses.get(str(run_id))
+        if not entries:
+            continue
+
+        db_distance = _last(run, "db_d_mm")
+        db_heading = _last(run, "db_a_deg")
+
+        if run["name"] == "multi_stop":
+            db_values = _column(run, "db_d_mm")
+            if db_values is None or len(entries) != len(db_values):
+                continue
+            measured = [_pose_distance(entries[0])]
+            odometry = [float(db_values[0]) / 1000.0]
+            for i in range(1, len(entries)):
+                measured.append(float(np.hypot(
+                    entries[i]["x_m"] - entries[i - 1]["x_m"],
+                    entries[i]["y_m"] - entries[i - 1]["y_m"],
+                )))
+                odometry.append((float(db_values[i]) - float(db_values[i - 1])) / 1000.0)
+            total_measured = float(np.sum(measured))
+            total_odometry = float(np.sum(odometry))
+            if total_odometry > 1e-6:
+                distance_candidates.append((
+                    _run_repeat(run),
+                    total_measured / total_odometry,
+                ))
+            continue
+
+        if db_distance is None:
+            continue
+
+        measured_distance = _pose_distance(entries[-1])
+        repeat = _run_repeat(run)
+        if "odometry_straight" in run["name"] and db_distance > 1e-6:
+            distance_candidates.append((
+                repeat,
+                measured_distance / (db_distance / 1000.0),
+            ))
+        elif "odometry_turn" in run["name"] and db_heading is not None:
+            if abs(db_heading) > 1e-6:
+                # The measured heading is counter-clockwise positive, like
+                # the planned trajectory, but the odometry angle is
+                # clockwise positive. Flip one of them so the ratio is the
+                # scale between them and not its negative.
+                heading_candidates.append((
+                    repeat,
+                    entries[-1]["heading_deg"] / -db_heading,
+                ))
+        elif run["name"].startswith("brake_from_") and db_distance > 1e-6:
+            brake_pairs.append((
+                run["name"],
+                repeat,
+                db_distance / 1000.0,
+                measured_distance,
+            ))
+
+    # The wall and the tape are two estimates of the same distance scale.
+    # They are NOT pooled: a median over two different estimates is
+    # neither of them, and the number the validator plans against has to
+    # be one of the estimates. The tape is the measurement, so it is the
+    # one that is used; the wall is the cross-check and is reported next
+    # to it, so a disagreement between the two shows up.
+    tape_values = [value for _repeat, value in distance_candidates]
+    homing_values = [value for _repeat, value in homing_candidates]
+    all_distance = tape_values + homing_values
+    if tape_values:
+        distance_scale = float(np.median(tape_values))
+        distance_scale_source = "tape"
+    elif homing_values:
+        distance_scale = float(np.median(homing_values))
+        distance_scale_source = "wall"
+    else:
+        distance_scale = float(distance_scale_default)
+        distance_scale_source = "default"
+    heading_scale = (
+        float(np.median([value for _repeat, value in heading_candidates]))
+        if heading_candidates
+        else 1.0
+    )
+
+    slip = []
+    for name, repeat, odometry_distance, measured_distance in brake_pairs:
+        expected = odometry_distance * distance_scale
         if expected > 1e-6:
             slip.append({
                 "run": name,
@@ -1267,6 +1673,8 @@ def _square_runs(runs):
             side_m = float(meta.get("square_side_mm", 0.0)) / 1000.0
         except (TypeError, ValueError):
             side_m = 0.0
+        if side_m <= 0.0 and corner_box.normalize_trial_id(name) in ("T4", "T5"):
+            side_m = corner_box.DEFAULT_SQUARE_SIDE_M
         if side_m <= 0.0:
             continue
         run_id = run["meta"].get("run_id")
@@ -1439,6 +1847,7 @@ def _fit_wheel_geometry(runs, poses, distance_scale=1.0, track_width_m=None):
         "kL": stats_l["mean"],
         "kR": stats_r["mean"],
         "b_eff_m": stats_b["mean"],
+        "asymmetry_delta_k": float(stats_r["mean"] - stats_l["mean"]),
         "lsq_agreement": bool(all(agreements)),
         "n_repeats": len(solutions),
     }
@@ -1468,10 +1877,14 @@ def _drift_points(runs, wheel_geom=None):
     """
     points = []
     for run in runs:
-        if not run["name"].startswith("straight_steps"):
+        is_t1 = corner_box.normalize_trial_id(
+            run["meta"].get("test") or run["name"]) == "T1"
+        if not (run["name"].startswith("straight_steps") or is_t1):
             continue
         times = _column(run, "t_ms")
         command = _column(run, "v_cmd_mm_s")
+        if (command is None or float(np.max(np.abs(command))) < 1e-6) and is_t1:
+            command = _column(run, "duty_l")
         speed = _measured_column(run, "v_meas_m_s")
         gyro = _column(run, "gyro_z_rad_s")
         if times is None or command is None or speed is None or gyro is None:
@@ -1961,20 +2374,58 @@ def _fit_body_parameters(straight_fits, turn_fits, stall, drivetrain,
 
 def fit_session(runs, poses=None, wheel_radius_m=0.028, wall_distance_m=None,
                 track_width_m=None, gearing=1.0, weigh_in=None):
-    poses = poses or {}
+    poses = dict(poses) if poses else {}
     _add_measured_outputs(runs, wheel_radius_m)
 
+    has_corner_box = any(
+        corner_box.normalize_trial_id(
+            r.get("meta", {}).get("test") or r.get("name", "")
+        ) is not None
+        for r in runs
+    )
+    cb_audit = None
+    active_runs = runs
+    if has_corner_box:
+        cb_audit = corner_box.audit_corner_box_session(
+            runs,
+            wheel_radius_m=wheel_radius_m,
+            track_width_m=track_width_m,
+        )
+        active_runs = cb_audit["ok_runs"] + cb_audit["non_corner_box_runs"]
+        for run in active_runs:
+            run_id = run.get("meta", {}).get("run_id")
+            if run_id is not None and str(run_id) not in poses:
+                cr = corner_box.contact_readout_from_run(
+                    run, track_width_m=track_width_m
+                )
+                if cr is not None:
+                    poses[str(run_id)] = [{
+                        "stop": 0,
+                        "x_m": float(cr["x_m"]),
+                        "y_m": float(cr["y_m"]),
+                        "heading_deg": float(cr["heading_deg"]),
+                    }]
+
     straight_fits = _step_fits_measured(
-        runs,
-        ("straight_steps",),
+        active_runs,
+        ("straight_steps", "t1_straight_step", "corner_box_t1"),
         "v_cmd_mm_s",
         "v_meas_m_s",
         command_scale=1.0 / 1000.0,
         command_threshold=0.005,
     )
+    if not straight_fits and has_corner_box:
+        straight_fits = _step_fits_measured(
+            active_runs,
+            ("t1_straight_step", "corner_box_t1"),
+            "duty_l",
+            "v_meas_m_s",
+            command_scale=0.6 / 100.0,
+            command_threshold=0.05,
+        )
     turn_fits = _step_fits_measured(
-        runs,
-        ("turn_steps",),
+        active_runs,
+        ("turn_steps", "t2_cw_spin", "t3_ccw_spin", "corner_box_t2", "corner_box_t3"),
         "w_cmd_deg_s",
         "w_meas_rad_s",
         command_scale=np.pi / 180.0,
@@ -1985,7 +2436,7 @@ def fit_session(runs, poses=None, wheel_radius_m=0.028, wall_distance_m=None,
     turn_summary = _summary(turn_fits)
 
     chirp_straight = _chirp_nrmse(
-        runs,
+        active_runs,
         ("chirp_straight",),
         "v_cmd_mm_s",
         "v_meas_m_s",
@@ -1993,7 +2444,7 @@ def fit_session(runs, poses=None, wheel_radius_m=0.028, wall_distance_m=None,
         straight_summary,
     )
     chirp_turn = _chirp_nrmse(
-        runs,
+        active_runs,
         ("chirp_turn",),
         "w_cmd_deg_s",
         "w_meas_rad_s",
@@ -2002,14 +2453,14 @@ def fit_session(runs, poses=None, wheel_radius_m=0.028, wall_distance_m=None,
     )
 
     reversal = next(
-        (run for run in runs if run["name"] == "reversal_backlash"),
+        (run for run in active_runs if run["name"] == "reversal_backlash"),
         None,
     )
     backlash = {"calibrated": False}
     if reversal is not None:
         reverse_delay = _reverse_delay(reversal, "v_meas_m_s")
         reversal_fits = _step_fits_measured(
-            runs,
+            active_runs,
             ("reversal_backlash",),
             "v_cmd_mm_s",
             "v_meas_m_s",
@@ -2029,27 +2480,74 @@ def fit_session(runs, poses=None, wheel_radius_m=0.028, wall_distance_m=None,
                 ),
             }
 
-    odometry, slip = _fit_odometry(runs, poses, wall_distance_m=wall_distance_m)
-    sensors = _static_summary(runs)
+    odometry, slip = _fit_odometry(active_runs, poses, wall_distance_m=wall_distance_m)
+    sensors = _static_summary(active_runs)
     geometry = _fit_wheel_geometry(
-        runs, poses, distance_scale=odometry.get("distance_scale", 1.0),
+        active_runs, poses, distance_scale=odometry.get("distance_scale", 1.0),
         track_width_m=track_width_m)
     geom_tuple = None
     if geometry.get("calibrated"):
         geom_tuple = (float(geometry["kL"]), float(geometry["kR"]),
                       float(geometry["b_eff_m"]))
-    drift = _fit_drift(runs, poses, sensors.get("gyro_z_bias_deg_s"),
+    drift = _fit_drift(active_runs, poses, sensors.get("gyro_z_bias_deg_s"),
                        wheel_geom=geom_tuple)
     if geometry.get("calibrated"):
         # The asymmetry and the drift share one heading-creep channel, so
         # the drift is fitted from the residual after the kinematics. The
         # shift is the number the old single-scale pipeline double-counted.
-        plain = _fit_drift(runs, poses, sensors.get("gyro_z_bias_deg_s"))
+        plain = _fit_drift(active_runs, poses, sensors.get("gyro_z_bias_deg_s"))
         if drift.get("calibrated") and plain.get("drift_deg_per_m") is not None:
             geometry["drift_shift_deg_per_m"] = float(
                 plain["drift_deg_per_m"] - drift["drift_deg_per_m"])
-    stall = _fit_stall_torque(runs)
-    drivetrain = _fit_no_load_speed(runs, wheel_radius_m)
+    stall = _fit_stall_torque(active_runs)
+    drivetrain = _fit_no_load_speed(active_runs, wheel_radius_m)
+
+    t1_motor = None
+    spin_info = None
+    if has_corner_box and cb_audit is not None:
+        ok_cb = cb_audit["ok_runs"]
+        t1_motor = corner_box.fit_t1_motor_curve(
+            ok_cb,
+            wheel_radius_m=wheel_radius_m,
+            gearing=float(gearing) if gearing else 1.0,
+        )
+        spin_info = corner_box.fit_spin_trials(
+            ok_cb,
+            wheel_radius_m=wheel_radius_m,
+            track_width_m=track_width_m,
+        )
+        if not stall.get("calibrated") and t1_motor.get("calibrated"):
+            stall = {
+                "calibrated": True,
+                "n_sources": t1_motor["n_sources"],
+                "t_max_nm": t1_motor["t_max_nm"],
+                "source": "corner_box_t1",
+            }
+        if not drivetrain.get("calibrated") and t1_motor.get("calibrated"):
+            drivetrain = {
+                "calibrated": True,
+                "n_sources": t1_motor["n_sources"],
+                "no_load_speed_rad_s": t1_motor["no_load_speed_rad_s"],
+                "back_emf_kv": t1_motor["back_emf_kv"],
+                "source": "corner_box_t1",
+            }
+        if not odometry.get("calibrated") and spin_info.get("gyro_yaw_scale") is not None:
+            odometry["calibrated"] = True
+            odometry["heading_scale"] = float(spin_info["gyro_yaw_scale"])
+            odometry["n_heading_sources"] = 1
+        if not backlash.get("calibrated") and spin_info.get("calibrated"):
+            backlash = {
+                "calibrated": True,
+                "reverse_delay_s": spin_info.get("spin_delay_s"),
+                "torque_symmetry": spin_info.get("torque_symmetry"),
+            }
+        if not slip.get("calibrated") and cb_audit["tier_status"]["tier"] >= 2:
+            cb_slip = corner_box.fit_corner_box_brake_slip(
+                ok_cb, wheel_radius_m=wheel_radius_m
+            )
+            if cb_slip.get("calibrated"):
+                slip = cb_slip
+
     mass, inertia = _fit_body_parameters(
         straight_fits, turn_fits, stall, drivetrain,
         wheel_radius_m, track_width_m,
@@ -2060,7 +2558,7 @@ def fit_session(runs, poses=None, wheel_radius_m=0.028, wall_distance_m=None,
     bad_rows = sum(int(run.get("bad_rows", 0) or 0) for run in runs)
     missing_rows = sum(int(run.get("missing_rows", 0) or 0) for run in runs)
 
-    return {
+    result = {
         "wheel_radius_m": float(wheel_radius_m),
         # The rows the session carried with a non-finite number. They are
         # not data, so they are not in the fit; the count is here so the
@@ -2104,6 +2602,15 @@ def fit_session(runs, poses=None, wheel_radius_m=0.028, wall_distance_m=None,
             for run in runs
         },
     }
+    if has_corner_box and cb_audit is not None:
+        result["corner_box"] = {
+            **cb_audit["tier_status"],
+            "audits": cb_audit["audits"],
+            "flagged_trials": cb_audit["flagged_trials"],
+            "t1_motor_curve": t1_motor,
+            "spin_trials": spin_info,
+        }
+    return result
 
 
 # ---------------------------------------------------------------------------

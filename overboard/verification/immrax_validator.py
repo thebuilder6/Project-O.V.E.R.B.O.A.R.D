@@ -19,7 +19,7 @@ from overboard.models.drivetrain_physics import (
 )
 from overboard.models.jax_ramsete import JAXRamseteController, quantize_drive_command
 from overboard.sysid.digital_twin import DigitalTwinConfig
-from typing import List, Dict, Any, Tuple, Optional
+from typing import List, Dict, Any, Tuple, Optional, Callable, Sequence
 import math
 
 
@@ -116,7 +116,216 @@ CONTROLLER_INCLUSIONS = ("nat", "jac", "mjac")
 # the closed-loop map explodes (627 mm on a 1 m straight), because that is
 # the naive interval Ramsete the "interval" feedback mode already avoids.
 PROPAGATION = "plant"
-PROPAGATIONS = ("plant", "tick")
+PROPAGATIONS = ("plant", "tick", "pybricks_1d")
+
+DEFAULT_WALL_EPS_MECH_M = 0.001
+DEFAULT_WALL_EPS_THETA_RAD = math.radians(0.5)
+
+
+def project_wall_datum_interval(
+    pose_interval: Any,
+    wall_normal_rad: float = 0.0,
+    wall_datum_coord: Optional[Tuple[float, float]] = None,
+    wall_heading_rad: Optional[float] = None,
+    eps_mech_m: float = DEFAULT_WALL_EPS_MECH_M,
+    eps_theta_rad: float = DEFAULT_WALL_EPS_THETA_RAD,
+) -> Any:
+    """Hybrid wall-alignment projection operator P_wall.
+
+    Contracts the reachable pose/state interval at a physical wall contact
+    datum while preserving unobservable tangential uncertainty parallel to the
+    wall:
+      - Normal coordinate interval collapses to [n_nom - eps_mech, n_nom + eps_mech].
+      - Heading interval collapses to [theta_nom - eps_theta, theta_nom + eps_theta].
+      - Tangential coordinate interval along the wall is preserved.
+      - Velocity / angular-velocity intervals (indices 3:5 when present) reset to [0, 0].
+    """
+    phi = float(wall_normal_rad)
+    nx = math.cos(phi)
+    ny = math.sin(phi)
+    tx = -ny
+    ty = nx
+    # Snap tiny floating-point trig noise at cardinal wall angles so axis-aligned
+    # walls do not introduce artificial cross-coupling bloat.
+    if abs(nx) < 1e-12:
+        nx = 0.0
+        ty = 0.0
+        ny = 1.0 if ny >= 0 else -1.0
+        tx = -ny
+    elif abs(ny) < 1e-12:
+        ny = 0.0
+        tx = 0.0
+        nx = 1.0 if nx >= 0 else -1.0
+        ty = nx
+
+    eps_m = max(0.0, float(eps_mech_m))
+    eps_th = max(0.0, float(eps_theta_rad))
+
+    if isinstance(pose_interval, dict):
+        x_lo = float(pose_interval["x_min"])
+        x_hi = float(pose_interval["x_max"])
+        y_lo = float(pose_interval["y_min"])
+        y_hi = float(pose_interval["y_max"])
+        th_lo = float(pose_interval.get("theta_min", 0.0))
+        th_hi = float(pose_interval.get("theta_max", 0.0))
+        mid_x = 0.5 * (x_lo + x_hi)
+        mid_y = 0.5 * (y_lo + y_hi)
+        hx = 0.5 * max(0.0, x_hi - x_lo)
+        hy = 0.5 * max(0.0, y_hi - y_lo)
+
+        t_mid = tx * mid_x + ty * mid_y
+        t_half = abs(tx) * hx + abs(ty) * hy
+        if wall_datum_coord is not None:
+            n_nom = nx * float(wall_datum_coord[0]) + ny * float(wall_datum_coord[1])
+        else:
+            n_nom = nx * mid_x + ny * mid_y
+
+        new_mid_x = n_nom * nx + t_mid * tx
+        new_mid_y = n_nom * ny + t_mid * ty
+        new_hx = abs(nx) * eps_m + abs(tx) * t_half
+        new_hy = abs(ny) * eps_m + abs(ty) * t_half
+
+        th_nom = float(wall_heading_rad) if wall_heading_rad is not None else 0.5 * (th_lo + th_hi)
+        out = dict(pose_interval)
+        out["x_min"] = new_mid_x - new_hx
+        out["x_max"] = new_mid_x + new_hx
+        out["y_min"] = new_mid_y - new_hy
+        out["y_max"] = new_mid_y + new_hy
+        out["theta_min"] = th_nom - eps_th
+        out["theta_max"] = th_nom + eps_th
+        out["wall_projected"] = True
+        return out
+
+    if isinstance(pose_interval, Interval):
+        lo = np.asarray(pose_interval.lower, dtype=float).copy()
+        hi = np.asarray(pose_interval.upper, dtype=float).copy()
+        mid_x = 0.5 * (lo[0] + hi[0])
+        mid_y = 0.5 * (lo[1] + hi[1])
+        hx = 0.5 * max(0.0, hi[0] - lo[0])
+        hy = 0.5 * max(0.0, hi[1] - lo[1])
+
+        t_mid = tx * mid_x + ty * mid_y
+        t_half = abs(tx) * hx + abs(ty) * hy
+        if wall_datum_coord is not None:
+            n_nom = nx * float(wall_datum_coord[0]) + ny * float(wall_datum_coord[1])
+        else:
+            n_nom = nx * mid_x + ny * mid_y
+
+        new_mid_x = n_nom * nx + t_mid * tx
+        new_mid_y = n_nom * ny + t_mid * ty
+        new_hx = abs(nx) * eps_m + abs(tx) * t_half
+        new_hy = abs(ny) * eps_m + abs(ty) * t_half
+        th_nom = float(wall_heading_rad) if wall_heading_rad is not None else 0.5 * (lo[2] + hi[2])
+
+        lo[0], hi[0] = new_mid_x - new_hx, new_mid_x + new_hx
+        lo[1], hi[1] = new_mid_y - new_hy, new_mid_y + new_hy
+        lo[2], hi[2] = th_nom - eps_th, th_nom + eps_th
+        if lo.shape[0] >= 5:
+            lo[3:5] = 0.0
+            hi[3:5] = 0.0
+        return Interval(jnp.asarray(lo, dtype=jnp.float64), jnp.asarray(hi, dtype=jnp.float64))
+
+    raise TypeError(f"Unsupported pose_interval type {type(pose_interval).__name__}")
+
+
+def _wall_params_from_sample(sample: Dict[str, Any]) -> Tuple[float, Tuple[float, float], float]:
+    cm = str(sample.get("contact_mode", "") or "").strip().lower()
+    if cm.endswith("_south"):
+        normal_rad = -0.5 * math.pi
+    elif cm.endswith("_north"):
+        normal_rad = 0.5 * math.pi
+    elif cm.endswith("_west"):
+        normal_rad = math.pi
+    elif cm.endswith("_east"):
+        normal_rad = 0.0
+    elif sample.get("wall_normal_rad") is not None:
+        normal_rad = float(sample["wall_normal_rad"])
+    else:
+        normal_rad = float(sample.get("heading", 0.0))
+    raw_datum = sample.get("wall_datum_coord")
+    if raw_datum is not None:
+        if isinstance(raw_datum, (list, tuple)):
+            datum = (float(raw_datum[0]), float(raw_datum[1]))
+        else:
+            datum = float(raw_datum)
+    else:
+        datum = (float(sample["x"]), float(sample["y"]))
+    if sample.get("wall_heading_rad") is not None:
+        heading = float(sample["wall_heading_rad"])
+    else:
+        heading = float(sample.get("heading", normal_rad))
+    return normal_rad, datum, heading
+
+
+def _resolve_sample_interaction_loads(
+    samples: Sequence[Dict[str, Any]],
+    interaction_forces: Optional[Sequence[Dict[str, Any]]],
+    waypoints: Optional[Sequence[Any]] = None,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Map active interaction_forces zones onto trajectory samples (f_lo, f_hi, d_arm)."""
+    n = len(samples)
+    f_lo = np.zeros(n, dtype=float)
+    f_hi = np.zeros(n, dtype=float)
+    d_arm = np.zeros(n, dtype=float)
+
+    s_cum = np.zeros(n, dtype=float)
+    for k in range(1, n):
+        s_cum[k] = s_cum[k - 1] + math.hypot(
+            float(samples[k]["x"]) - float(samples[k - 1]["x"]),
+            float(samples[k]["y"]) - float(samples[k - 1]["y"]),
+        )
+
+    wp_s: Optional[List[float]] = None
+    if waypoints and len(waypoints) >= 2:
+        wp_s = [0.0]
+        for i in range(len(waypoints) - 1):
+            w0, w1 = waypoints[i], waypoints[i + 1]
+            x0 = float(w0["x"]) if isinstance(w0, dict) else float(w0[0])
+            y0 = float(w0["y"]) if isinstance(w0, dict) else float(w0[1])
+            x1 = float(w1["x"]) if isinstance(w1, dict) else float(w1[0])
+            y1 = float(w1["y"]) if isinstance(w1, dict) else float(w1[1])
+            wp_s.append(wp_s[-1] + math.hypot(x1 - x0, y1 - y0))
+
+    zones = list(interaction_forces) if interaction_forces else []
+    for k, s in enumerate(samples):
+        f_nom_k = float(s.get("interaction_force_n", 0.0) or 0.0)
+        f_unc_k = abs(float(s.get("interaction_force_uncertainty_n", 0.0) or 0.0))
+        tau_nom_k = f_nom_k * float(s.get("interaction_moment_arm_m", 0.0) or 0.0)
+        tau_unc_k = abs(f_unc_k * float(s.get("interaction_moment_arm_m", 0.0) or 0.0))
+
+        seg_k = s.get("segment_index")
+        s_pos = float(s_cum[k])
+        for zone in zones:
+            if not isinstance(zone, dict):
+                continue
+            z_seg = zone.get("segment_index")
+            s_start = zone.get("s_start_m")
+            s_end = zone.get("s_end_m")
+            if s_start is not None and s_end is not None and float(s_end) > float(s_start):
+                if s_pos < float(s_start) - 1e-6 or s_pos > float(s_end) + 1e-6:
+                    continue
+            elif z_seg is not None:
+                if seg_k is not None:
+                    if int(seg_k) != int(z_seg):
+                        continue
+                elif wp_s is not None and 0 <= int(z_seg) < len(wp_s) - 1:
+                    if s_pos < wp_s[int(z_seg)] - 1e-6 or s_pos > wp_s[int(z_seg) + 1] + 1e-6:
+                        continue
+            f_z = float(zone.get("force_n", 0.0) or 0.0)
+            unc_z = abs(float(zone.get("force_uncertainty_n", 0.0) or 0.0))
+            arm_z = float(zone.get("moment_arm_m", 0.0) or 0.0)
+            f_nom_k += f_z
+            f_unc_k += unc_z
+            tau_nom_k += f_z * arm_z
+            tau_unc_k += unc_z * abs(arm_z)
+
+        f_lo[k] = f_nom_k - f_unc_k
+        f_hi[k] = f_nom_k + f_unc_k
+        d_arm[k] = (tau_nom_k / f_nom_k) if abs(f_nom_k) > 1e-9 else (
+            tau_unc_k / max(f_unc_k, 1e-9) if f_unc_k > 0.0 else 0.0
+        )
+
+    return f_lo, f_hi, d_arm
 
 # Which inclusion function embeds the closed-loop tick map.
 #
@@ -1026,7 +1235,10 @@ class ImmraxValidator:
                             track_width_range: Optional[Tuple[float, float]] = None,
                             wheel_radius_range: Optional[Tuple[float, float]] = None,
                             inertia_range: Optional[Tuple[float, float]] = None,
-                            safety_threshold_m: float = 0.005) -> Dict[str, Any]:
+                            safety_threshold_m: float = 0.005,
+                            progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+                            interaction_forces: Optional[Sequence[Dict[str, Any]]] = None,
+                            waypoints: Optional[Sequence[Any]] = None) -> Dict[str, Any]:
         if not samples:
             # An empty list used to reach jnp.max and raise "zero-size array
             # to reduction operation max", which read as an Immrax error
@@ -1037,6 +1249,12 @@ class ImmraxValidator:
         vr = jnp.array([s['vr'] for s in samples])
         al = jnp.array([s['al'] for s in samples])
         ar = jnp.array([s['ar'] for s in samples])
+        f_ext_lo_np, f_ext_hi_np, d_arm_np = _resolve_sample_interaction_loads(
+            samples, interaction_forces, waypoints=waypoints
+        )
+        f_ext_lo = jnp.array(f_ext_lo_np, dtype=jnp.float64)
+        f_ext_hi = jnp.array(f_ext_hi_np, dtype=jnp.float64)
+        d_arm_arr = jnp.array(d_arm_np, dtype=jnp.float64)
 
         cof_interval = Interval(*cof_range)
         torque_margin_interval = Interval(*torque_margin_range)
@@ -1055,15 +1273,17 @@ class ImmraxValidator:
         wheel_radius_iv = Interval(*wr_range)
         inertia_iv = Interval(*ine_range)
 
-        def check_sample_interval(vl_val, vr_val, al_val, ar_val):
-            # 1. Interval Dynamics
+        def check_sample_interval(vl_val, vr_val, al_val, ar_val, f_lo_val, f_hi_val, arm_val):
+            # 1. Interval Dynamics (+ optional interaction feedforward wrench)
             a_val = (al_val + ar_val) / 2.0
             alpha_val = interval(ar_val - al_val) / track_width_iv
             f_total = self.cfg.mass * a_val
             m_total = inertia_iv * alpha_val
 
-            fr = (interval(f_total) + (m_total * interval(2.0) / track_width_iv)) / interval(2.0)
-            fl = interval(f_total) - fr
+            f_ext_iv = Interval(f_lo_val, f_hi_val)
+            tau_ext_iv = f_ext_iv * interval(arm_val)
+            fr = (interval(f_total) + f_ext_iv + ((m_total + tau_ext_iv) * interval(2.0) / track_width_iv)) / interval(2.0)
+            fl = (interval(f_total) + f_ext_iv) - fr
 
             # 2. Interval-Aware Motor Torque Curves
             omega_l = (interval(jnp.abs(vl_val)) / wheel_radius_iv) * interval(self.cfg.gearing)
@@ -1114,11 +1334,14 @@ class ImmraxValidator:
 
         (motor_vios_l, motor_vios_r, traction_vios, slip_ls, slip_rs,
          motor_utils_l, motor_utils_r, traction_utils,
-         slip_utils_l, slip_utils_r) = vmap(check_sample_interval)(vl, vr, al, ar)
+         slip_utils_l, slip_utils_r) = vmap(check_sample_interval)(
+             vl, vr, al, ar, f_ext_lo, f_ext_hi, d_arm_arr
+         )
 
         unrolled_samples = unroll_trajectory_headings(samples)
         reach_report = self.compute_reachability(
-            unrolled_samples, backlash_range, tw_range, wr_range, cof_range, torque_margin_range, ine_range
+            unrolled_samples, backlash_range, tw_range, wr_range, cof_range,
+            torque_margin_range, ine_range, progress_callback=progress_callback
         )
 
         max_motor_vio = jnp.maximum(jnp.max(motor_vios_l), jnp.max(motor_vios_r))
@@ -1189,7 +1412,7 @@ class ImmraxValidator:
             "passed": bool(is_physically_safe)
         }
 
-    def _tick_initial_state(self, samples):
+    def _tick_initial_state(self, samples, projected_box: Optional[Dict[str, Any]] = None):
         """The tick map's starting box: 1 mm on the pose, the rest exact.
 
         The state is the plant's state, then the belief, then the delayed
@@ -1203,10 +1426,24 @@ class ImmraxValidator:
         # The state is the plant's state, then the belief, then the delayed
         # commands. The pose starts with 1 mm of uncertainty; everything else
         # starts exact.
-        lower = jnp.concatenate([start_pose - 0.001,
-                                 jnp.zeros(n_plant - 3)])
-        upper = jnp.concatenate([start_pose + 0.001,
-                                 jnp.zeros(n_plant - 3)])
+        if projected_box is not None:
+            pose_lo = jnp.array([
+                float(projected_box["x_min"]),
+                float(projected_box["y_min"]),
+                float(projected_box["theta_min"]),
+            ])
+            pose_hi = jnp.array([
+                float(projected_box["x_max"]),
+                float(projected_box["y_max"]),
+                float(projected_box["theta_max"]),
+            ])
+            lower = jnp.concatenate([pose_lo, jnp.zeros(n_plant - 3)])
+            upper = jnp.concatenate([pose_hi, jnp.zeros(n_plant - 3)])
+        else:
+            lower = jnp.concatenate([start_pose - 0.001,
+                                     jnp.zeros(n_plant - 3)])
+            upper = jnp.concatenate([start_pose + 0.001,
+                                     jnp.zeros(n_plant - 3)])
         if self._carry_belief:
             if self.belief_mode == "error":
                 # The estimate's ERROR starts as wide as the truth's own
@@ -1216,8 +1453,12 @@ class ImmraxValidator:
                 # are perfectly anti-correlated, which a box cannot say, so
                 # the error gets its own width - and the estimate is then
                 # the truth plus it.
-                lower = jnp.concatenate([lower, jnp.zeros(3) - 0.001])
-                upper = jnp.concatenate([upper, jnp.zeros(3) + 0.001])
+                if projected_box is not None:
+                    lower = jnp.concatenate([lower, lower[:3] - start_pose])
+                    upper = jnp.concatenate([upper, upper[:3] - start_pose])
+                else:
+                    lower = jnp.concatenate([lower, jnp.zeros(3) - 0.001])
+                    upper = jnp.concatenate([upper, jnp.zeros(3) + 0.001])
             else:
                 # The robot's own estimate starts where the robot starts,
                 # and it is exact: it is a reading, not an uncertain
@@ -1535,7 +1776,9 @@ class ImmraxValidator:
 
         return rollout
 
-    def _reachability_tick(self, samples, w_interval, backlash_half):
+    def _reachability_tick(self, samples, w_interval, backlash_half,
+                           progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+                           projected_box: Optional[Dict[str, Any]] = None):
         """Propagate the tube through the closed-loop tick map, compiled.
 
         The "plant" propagation embeds the plant and evaluates the controller
@@ -1567,10 +1810,32 @@ class ImmraxValidator:
         """
         N = len(samples)
         n_state = self.tick_map.xlen
-        x_init = self._tick_initial_state(samples)
+        x_init = self._tick_initial_state(samples, projected_box=projected_box)
         refs, active, valid, spreads, targets, num_ticks = \
             self._tick_schedule(samples, backlash_half)
-        out = self._tick_rollout(num_ticks)(
+        total_ticks = max(1, int(np.sum(active)))
+        if progress_callback is not None:
+            try:
+                progress_callback({
+                    "substage": "compiling_xla",
+                    "stage_fraction": 0.05,
+                    "detail": "Compiling closed-loop tick graph...",
+                })
+            except Exception:  # noqa: BLE001 - progress must never break validation
+                pass
+        rollout_fn = self._tick_rollout(num_ticks)
+        if progress_callback is not None:
+            try:
+                progress_callback({
+                    "substage": "interval_rollout",
+                    "stage_fraction": 0.15,
+                    "tick": 0,
+                    "total_ticks": total_ticks,
+                    "detail": f"Propagating reachability tube: Tick 0/{total_ticks}",
+                })
+            except Exception:  # noqa: BLE001 - progress must never break validation
+                pass
+        out = rollout_fn(
             jnp.asarray(refs), jnp.asarray(active), jnp.asarray(valid),
             jnp.asarray(spreads), jnp.asarray(targets), x_init,
             w_interval.lower, w_interval.upper)
@@ -1590,7 +1855,10 @@ class ImmraxValidator:
         sum_sq_tracking = 0.0
         sum_sq_heading = 0.0
         n_tracked = 0
+        ticks_done = 0
+        chunk_step = max(1, (N - 1) // 4)
         for i in range(N - 1):
+            ticks_done += int(np.sum(active[i]))
             if bool(out["contrib"][i]):
                 tracking = float(out["m_tracking"][i])
                 heading = float(out["m_heading"][i])
@@ -1615,6 +1883,17 @@ class ImmraxValidator:
             if bool(out["unknown"][i]):
                 env["unknown"] = True
             envelope.append(env)
+            if progress_callback is not None and ((i + 1) % chunk_step == 0 or i == N - 2):
+                try:
+                    progress_callback({
+                        "substage": "interval_rollout",
+                        "stage_fraction": 0.15 + 0.75 * (float(ticks_done) / float(total_ticks)),
+                        "tick": ticks_done,
+                        "total_ticks": total_ticks,
+                        "detail": f"Propagating reachability tube: Tick {ticks_done}/{total_ticks}",
+                    })
+                except Exception:  # noqa: BLE001 - progress must never break validation
+                    pass
 
         diverged = bool(out["diverged"])
         if not all(valid):
@@ -1639,37 +1918,102 @@ class ImmraxValidator:
             "propagation": "tick",
         }
 
-    def compute_reachability(self, samples: List[Dict[str, Any]],
-                             backlash_range: Tuple[float, float],
-                             track_width_range: Tuple[float, float],
-                             wheel_radius_range: Tuple[float, float],
-                             cof_range: Tuple[float, float],
-                             torque_margin_range: Tuple[float, float],
-                             inertia_range: Tuple[float, float]) -> Dict[str, Any]:
+    def _compute_single_reachability(
+        self,
+        samples: List[Dict[str, Any]],
+        backlash_range: Tuple[float, float],
+        track_width_range: Tuple[float, float],
+        wheel_radius_range: Tuple[float, float],
+        cof_range: Tuple[float, float],
+        torque_margin_range: Tuple[float, float],
+        inertia_range: Tuple[float, float],
+        progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+        projected_box: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
         N = len(samples)
         if N < 2:
             return {
                 "max_error_m": 0.0,
                 "max_tracking_error_m": 0.0,
+                "rms_tracking_error_m": 0.0,
                 "max_heading_error_rad": 0.0,
+                "rms_heading_error_rad": 0.0,
                 "max_envelope_radius_m": 0.0,
                 "envelope": [],
                 "diverged": False,
                 "envelope_truncated": False,
+                "propagation": getattr(self, "propagation", PROPAGATION),
             }
 
         gain_range = getattr(self, "digital_twin_gain_range", (1.0, 1.0))
+        prop_mode = getattr(self, "propagation", PROPAGATION)
+
+        if prop_mode == "pybricks_1d":
+            from overboard.models.pybricks_drivebase import compute_pybricks_1d_reachability
+
+            return compute_pybricks_1d_reachability(
+                samples,
+                robot_config=self.cfg,
+                backlash_range=backlash_range,
+                track_width_range=track_width_range,
+                wheel_radius_range=wheel_radius_range,
+                cof_range=cof_range,
+                torque_margin_range=torque_margin_range,
+                inertia_range=inertia_range,
+                gain_range=gain_range,
+                inclusion=getattr(self, "tick_inclusion", "mjac"),
+            )
+
         w_lower = jnp.array([cof_range[0], torque_margin_range[0], backlash_range[0], track_width_range[0], wheel_radius_range[0], inertia_range[0], gain_range[0]])
         w_upper = jnp.array([cof_range[1], torque_margin_range[1], backlash_range[1], track_width_range[1], wheel_radius_range[1], inertia_range[1], gain_range[1]])
         w_interval = Interval(w_lower, w_upper)
 
-        if getattr(self, "propagation", PROPAGATION) == "tick":
+        if prop_mode == "tick":
             return self._reachability_tick(
-                samples, w_interval, 0.5 * float(w_upper[2]))
+                samples, w_interval, 0.5 * float(w_upper[2]),
+                progress_callback=progress_callback,
+                projected_box=projected_box,
+            )
 
+        total_ticks = max(
+            1,
+            sum(
+                max(
+                    1,
+                    int(
+                        math.ceil(
+                            max(0.0, float(samples[i + 1].get("t", 0.0)) - float(samples[i].get("t", 0.0)))
+                            / max(float(getattr(self, "control_dt", 0.02)), 1e-6)
+                        )
+                    ),
+                )
+                for i in range(N - 1)
+                if math.isfinite(float(samples[i + 1].get("t", 0.0)) - float(samples[i].get("t", 0.0)))
+            ),
+        )
+        if progress_callback is not None:
+            try:
+                progress_callback({
+                    "substage": "compiling_xla",
+                    "stage_fraction": 0.05,
+                    "detail": "Compiling closed-loop tick graph...",
+                })
+            except Exception:  # noqa: BLE001 - progress must never break validation
+                pass
         if not hasattr(self, "reachability_engine") or self.reachability_engine is None:
             self.reachability_engine = CompiledReachabilityEngine(self)
-        return self.reachability_engine.compute_reachability_report(
+        if progress_callback is not None:
+            try:
+                progress_callback({
+                    "substage": "interval_rollout",
+                    "stage_fraction": 0.15,
+                    "tick": 0,
+                    "total_ticks": total_ticks,
+                    "detail": f"Propagating reachability tube: Tick 0/{total_ticks}",
+                })
+            except Exception:  # noqa: BLE001 - progress must never break validation
+                pass
+        report = self.reachability_engine.compute_reachability_report(
             samples,
             backlash_range=backlash_range,
             track_width_range=track_width_range,
@@ -1678,3 +2022,152 @@ class ImmraxValidator:
             torque_margin_range=torque_margin_range,
             inertia_range=inertia_range,
         )
+        if progress_callback is not None:
+            try:
+                progress_callback({
+                    "substage": "interval_rollout",
+                    "stage_fraction": 0.90,
+                    "tick": total_ticks,
+                    "total_ticks": total_ticks,
+                    "detail": f"Propagating reachability tube: Tick {total_ticks}/{total_ticks}",
+                })
+            except Exception:  # noqa: BLE001 - progress must never break validation
+                pass
+        return report
+
+    def compute_reachability(self, samples: List[Dict[str, Any]],
+                             backlash_range: Tuple[float, float],
+                             track_width_range: Tuple[float, float],
+                             wheel_radius_range: Tuple[float, float],
+                             cof_range: Tuple[float, float],
+                             torque_margin_range: Tuple[float, float],
+                             inertia_range: Tuple[float, float],
+                             progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None) -> Dict[str, Any]:
+        N = len(samples)
+        if N < 2:
+            return self._compute_single_reachability(
+                samples, backlash_range, track_width_range, wheel_radius_range,
+                cof_range, torque_margin_range, inertia_range,
+                progress_callback=progress_callback,
+            )
+
+        # shortcut: the wall contact is declared by the mission (contact_mode
+        # wall_align), not sensed - a plan that misses the wall keeps the
+        # contracted tube. Upgrade by gating the projection on a sensed stall
+        # once KI-020's digital twin can replay it.
+        wall_indices = [
+            i for i in range(1, N)
+            if str(samples[i].get("contact_mode", "") or "").strip().lower().startswith("wall_align")
+        ]
+        if not wall_indices:
+            return self._compute_single_reachability(
+                samples, backlash_range, track_width_range, wheel_radius_range,
+                cof_range, torque_margin_range, inertia_range,
+                progress_callback=progress_callback,
+            )
+
+        prop_mode = getattr(self, "propagation", PROPAGATION)
+        cuts = [0] + wall_indices + ([N - 1] if wall_indices[-1] != N - 1 else [])
+        merged_envelope: List[Dict[str, Any]] = []
+        carry_proj_box: Optional[Dict[str, Any]] = None
+        extra_hx = 0.0
+        extra_hy = 0.0
+        diverged = False
+        wall_projections: List[Dict[str, Any]] = []
+
+        for c_idx in range(len(cuts) - 1):
+            start_i = cuts[c_idx]
+            end_i = cuts[c_idx + 1]
+            sub_samples = samples[start_i : end_i + 1]
+            sub_report = self._compute_single_reachability(
+                sub_samples, backlash_range, track_width_range, wheel_radius_range,
+                cof_range, torque_margin_range, inertia_range,
+                progress_callback=progress_callback if c_idx == 0 else None,
+                projected_box=carry_proj_box if prop_mode == "tick" else None,
+            )
+            sub_env = [dict(b) for b in sub_report.get("envelope", [])]
+            if prop_mode != "tick" and (extra_hx > 0.0 or extra_hy > 0.0):
+                for b in sub_env:
+                    b["x_min"] -= extra_hx
+                    b["x_max"] += extra_hx
+                    b["y_min"] -= extra_hy
+                    b["y_max"] += extra_hy
+
+            if bool(sub_report.get("diverged", False)):
+                diverged = True
+
+            if end_i in wall_indices and sub_env:
+                pre_box = dict(sub_env[-1])
+                normal_rad, datum, heading = _wall_params_from_sample(samples[end_i])
+                eps_m_raw = samples[end_i].get("eps_mech_m", samples[end_i].get("wall_eps_mech_m"))
+                eps_th_raw = samples[end_i].get("eps_theta_rad", samples[end_i].get("wall_eps_theta_rad"))
+                eps_m = float(eps_m_raw) if eps_m_raw is not None else DEFAULT_WALL_EPS_MECH_M
+                eps_th = float(eps_th_raw) if eps_th_raw is not None else DEFAULT_WALL_EPS_THETA_RAD
+                proj_box = project_wall_datum_interval(
+                    pre_box,
+                    wall_normal_rad=normal_rad,
+                    wall_datum_coord=datum,
+                    wall_heading_rad=heading,
+                    eps_mech_m=eps_m,
+                    eps_theta_rad=eps_th,
+                )
+                sub_env[-1] = proj_box
+                carry_proj_box = proj_box
+                extra_hx = max(0.0, 0.5 * (proj_box["x_max"] - proj_box["x_min"]) - 0.001)
+                extra_hy = max(0.0, 0.5 * (proj_box["y_max"] - proj_box["y_min"]) - 0.001)
+                wall_projections.append({
+                    "sample_index": end_i,
+                "eps_mech_m": float(eps_m),
+                "eps_theta_rad": float(eps_th),
+                    "pre_radius_m": math.hypot(
+                        0.5 * (pre_box["x_max"] - pre_box["x_min"]),
+                        0.5 * (pre_box["y_max"] - pre_box["y_min"]),
+                    ),
+                    "post_radius_m": math.hypot(
+                        0.5 * (proj_box["x_max"] - proj_box["x_min"]),
+                        0.5 * (proj_box["y_max"] - proj_box["y_min"]),
+                    ),
+                })
+
+            if c_idx == 0:
+                merged_envelope.extend(sub_env)
+            else:
+                merged_envelope.extend(sub_env[1:])
+
+        max_tracking_error = 0.0
+        max_heading_error = 0.0
+        max_envelope_radius = 0.0
+        max_total_error = 0.0
+        sum_sq_tracking = 0.0
+        sum_sq_heading = 0.0
+        n_tracked = max(0, len(merged_envelope) - 1)
+        for k, env in enumerate(merged_envelope[1:], start=1):
+            s_k = samples[k]
+            mid_x = 0.5 * (env["x_min"] + env["x_max"])
+            mid_y = 0.5 * (env["y_min"] + env["y_max"])
+            mid_h = 0.5 * (env.get("theta_min", s_k["heading"]) + env.get("theta_max", s_k["heading"]))
+            t_err = math.hypot(mid_x - float(s_k["x"]), mid_y - float(s_k["y"]))
+            h_err = abs((mid_h - float(s_k["heading"]) + math.pi) % (2.0 * math.pi) - math.pi)
+            rad = math.hypot(0.5 * (env["x_max"] - env["x_min"]), 0.5 * (env["y_max"] - env["y_min"]))
+            env["tracking_error_m"] = t_err
+            env["heading_error_rad"] = h_err
+            max_tracking_error = max(max_tracking_error, t_err)
+            max_heading_error = max(max_heading_error, h_err)
+            max_envelope_radius = max(max_envelope_radius, rad)
+            max_total_error = max(max_total_error, t_err + rad)
+            sum_sq_tracking += t_err ** 2
+            sum_sq_heading += h_err ** 2
+
+        return {
+            "max_error_m": max_total_error,
+            "max_tracking_error_m": max_tracking_error,
+            "rms_tracking_error_m": math.sqrt(sum_sq_tracking / n_tracked) if n_tracked else 0.0,
+            "max_heading_error_rad": max_heading_error,
+            "rms_heading_error_rad": math.sqrt(sum_sq_heading / n_tracked) if n_tracked else 0.0,
+            "max_envelope_radius_m": max_envelope_radius,
+            "envelope": merged_envelope,
+            "diverged": diverged,
+            "envelope_truncated": bool(diverged),
+            "propagation": prop_mode,
+            "wall_projections": wall_projections,
+        }

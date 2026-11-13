@@ -170,6 +170,103 @@ class TestCacheFingerprints(unittest.TestCase):
         self.assertIsNotNone(value)
         self.assertEqual(value, self.cache.file_hash("pybricks_code"))
 
+    def test_agent_metadata_dirs_are_in_ignored_dirs(self):
+        self.assertIn(".agents", testcache._IGNORED_DIRS)
+        self.assertIn(".opencode", testcache._IGNORED_DIRS)
+
+    def test_files_in_agents_and_opencode_do_not_invalidate_fingerprint(self):
+        tmp_root = Path(self._tmp.name).resolve() / "repo"
+        tmp_root.mkdir()
+        (tmp_root / "run_tests.py").write_text("# runner\n", encoding="utf-8")
+        (tmp_root / "testcache.py").write_text("# cache\n", encoding="utf-8")
+        (tmp_root / "sample_mod.py").write_text("VALUE = 1\n", encoding="utf-8")
+
+        cache_path = Path(self._tmp.name) / "isolated_cache.json"
+        with patch.object(testcache, "REPO_ROOT", tmp_root), \
+                patch.object(testcache, "_MODULES", None):
+            cache = testcache.Cache(path=cache_path)
+            klass = _dummy(
+                "IsolatedPasses",
+                lambda self: self.assertTrue(len(os.listdir(tmp_root)) > 0),
+            )
+            first = _run(klass, cache)
+            self.assertEqual(len(first.failures), 0)
+            self.assertEqual(len(first.errors), 0)
+            deps = _deps_of(cache, "dummy.IsolatedPasses.test_it")
+            self.assertIn(".", deps)
+            before_key = cache.entries["dummy.IsolatedPasses.test_it"]["key"]
+
+            # Create files inside .agents/ and .opencode/ only AFTER the first run.
+            agents_dir = tmp_root / ".agents" / "teamwork"
+            opencode_dir = tmp_root / ".opencode"
+            agents_dir.mkdir(parents=True)
+            opencode_dir.mkdir(parents=True)
+            (agents_dir / "state.json").write_text('{"step": 1}', encoding="utf-8")
+            (agents_dir / "helper.py").write_text("X = 1\n", encoding="utf-8")
+            (opencode_dir / "opencode.json").write_text('{"ok": true}', encoding="utf-8")
+            (opencode_dir / "plugin.py").write_text("Y = 2\n", encoding="utf-8")
+
+            testcache._MODULES = None
+            cache._hashes.clear()
+            modules = cache.modules()
+            self.assertIn("sample_mod", modules)
+            self.assertFalse(any(name.startswith((".agents", ".opencode"))
+                                 for name in modules))
+            self.assertEqual(cache.key(deps), before_key)
+            self.assertIsNotNone(cache.should_skip("dummy.IsolatedPasses.test_it"))
+            with patch.object(testcache, "_AGENT_IGNORED_DIRS", frozenset()):
+                cache._hashes.clear()
+                self.assertNotEqual(cache.key(deps), before_key)
+                self.assertIsNone(cache.should_skip("dummy.IsolatedPasses.test_it"))
+
+    def test_touching_or_listing_agents_and_opencode_is_ignored_by_watch(self):
+        tmp_root = Path(self._tmp.name).resolve() / "repo_watch"
+        tmp_root.mkdir()
+        (tmp_root / "run_tests.py").write_text("# runner\n", encoding="utf-8")
+        (tmp_root / "testcache.py").write_text("# cache\n", encoding="utf-8")
+        agents_dir = tmp_root / ".agents" / "teamwork"
+        opencode_dir = tmp_root / ".opencode"
+        agents_dir.mkdir(parents=True)
+        opencode_dir.mkdir(parents=True)
+        agent_file = agents_dir / "state.json"
+        opencode_file = opencode_dir / "session.json"
+        agent_file.write_text('{"n": 1}', encoding="utf-8")
+        opencode_file.write_text('{"n": 1}', encoding="utf-8")
+
+        def touches_agent_dirs(self):
+            os.listdir(tmp_root)
+            os.listdir(agents_dir)
+            os.listdir(opencode_dir)
+            with open(agent_file, "r", encoding="utf-8") as handle:
+                handle.read()
+            with open(opencode_file, "r", encoding="utf-8") as handle:
+                handle.read()
+            with open(agents_dir / "write.json", "w", encoding="utf-8") as handle:
+                handle.write("{}")
+
+        cache_path = Path(self._tmp.name) / "watch_cache.json"
+        with patch.object(testcache, "REPO_ROOT", tmp_root), \
+                patch.object(testcache, "_MODULES", None):
+            cache = testcache.Cache(path=cache_path)
+            klass = _dummy("TouchesAgents", touches_agent_dirs)
+            first = _run(klass, cache)
+            self.assertEqual(len(first.failures), 0)
+            self.assertEqual(len(first.errors), 0)
+
+            deps = _deps_of(cache, "dummy.TouchesAgents.test_it")
+            self.assertFalse(any(".agents" in d or ".opencode" in d for d in deps))
+            self.assertFalse(cache.entries["dummy.TouchesAgents.test_it"]["writes"])
+
+            # Mutate, add, and delete files in .agents/ and .opencode/.
+            agent_file.write_text('{"n": 2, "extra": "changed"}', encoding="utf-8")
+            (agents_dir / "new_state.json").write_text("more", encoding="utf-8")
+            opencode_file.unlink()
+
+            self.assertIsNotNone(cache.should_skip("dummy.TouchesAgents.test_it"))
+            second = _run(klass, cache)
+            self.assertEqual(len(second.skipped), 1)
+            self.assertIn("cache:", second.skipped[0][1])
+
 
 class TestCacheRecords(unittest.TestCase):
     """The cache is a JSON file that survives a reload."""

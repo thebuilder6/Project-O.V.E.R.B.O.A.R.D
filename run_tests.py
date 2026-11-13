@@ -102,8 +102,6 @@ from tests.test_paths import TestCanonicalPaths
 from tests.test_polish import (
     TestPlannerCandidateSet,
     TestReachabilityEngine,
-    TestGradientPolish,
-    TestCandidatePolish,
     TestPlanGates,
 )
 from tests.test_envelope_soundness import (
@@ -261,10 +259,23 @@ from tests.test_regressions import (
     TestWriteGateIntegration,
     TestOpenLoopModel,
 )
+from tests.test_obstacle_sdf import TestObstacleSdf
+from tests.test_corner_box_sysid import (
+    TestContactReadoutAndUMBmark,
+    TestBadRunRejectionDetectors,
+    TestProgressiveCalibrationTiersAndRecovery,
+    TestPybricksCornerBoxScript,
+)
+from tests.test_disturbance_observer import TestDisturbanceObserver
+from tests.test_wall_alignment import TestWallAlignment
 
 # JAX-dependent tests (skip if jax is not installed)
 try:
     from tests.test_jax_ramsete import TestJAXRamsete, TestJAXDriveQuantization
+    from tests.test_pybricks_importer import (
+        TestPybricksScriptImporter,
+        TestPybricksMotionSynthesizerAndDual1D,
+    )
     JAX_AVAILABLE = True
 except ImportError as e:
     print(f"Warning: JAX-dependent tests skipped ({e})")
@@ -390,8 +401,6 @@ def test_classes():
         TestCanonicalPaths,
         TestPlannerCandidateSet,
         TestReachabilityEngine,
-        TestGradientPolish,
-        TestCandidatePolish,
         TestPlanGates,
         TestTheRuntimeFootprint,
         TestNoPhantomTurnRate,
@@ -457,12 +466,21 @@ def test_classes():
         TestCacheSkipsUnchangedCode,
         TestCacheFingerprints,
         TestCacheRecords,
+        TestObstacleSdf,
+        TestContactReadoutAndUMBmark,
+        TestBadRunRejectionDetectors,
+        TestProgressiveCalibrationTiersAndRecovery,
+        TestPybricksCornerBoxScript,
+        TestDisturbanceObserver,
+        TestWallAlignment,
         TestRandomRobots,
     ]
     if JAX_AVAILABLE:
         classes = [
             TestJAXRamsete,
             TestJAXDriveQuantization,
+            TestPybricksScriptImporter,
+            TestPybricksMotionSynthesizerAndDual1D,
         ] + classes
     return classes
 

@@ -83,6 +83,72 @@ class TestSessionFile(unittest.TestCase):
         self.assertEqual(runs[0]["meta"]["run_id"], "7")
         self.assertEqual(runs[0]["columns"]["speed"], 1)
 
+    def test_parse_and_capture_50hz_telemetry_into_last_run_csv(self):
+        lines = [
+            "Hub runner: following the pushed trajectory...",
+            "TELEMETRY_START",
+            "t_ms,v_L,v_R,duty_L,duty_R,yaw_rate_deg_s,pose_x,pose_y,heading",
+            "0,0.00,0.00,0.00,0.00,0.00,0.000,0.000,0.000",
+            "20,0.18,0.20,0.45,0.48,6.00,0.004,0.000,0.002",
+            "40,NaN,0.20,0.45,0.48,6.00,0.008,0.000,0.004",
+            "TELEM,60,0.22,0.22,0.50,0.50,0.00,0.012,0.001,0.004",
+            "TELEMETRY_END",
+            "POSE,0.0120,0.0010,0.23",
+            "Hub runner: done.",
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            last_run = os.path.join(tmp, "last_run.csv")
+            rows = hub_deploy.capture_telemetry(lines, out_path=last_run)
+            self.assertEqual(len(rows), 3)
+            self.assertAlmostEqual(rows[0]["t_ms"], 0.0)
+            self.assertAlmostEqual(rows[1]["v_L"], 0.18)
+            self.assertAlmostEqual(rows[1]["duty_R"], 0.48)
+            self.assertAlmostEqual(rows[2]["t_ms"], 60.0)
+            self.assertAlmostEqual(rows[2]["pose_x"], 0.012)
+
+            reloaded = hub_deploy.read_telemetry_csv(last_run)
+            self.assertEqual(len(reloaded), 3)
+            for col in hub_deploy.TELEMETRY_COLUMNS:
+                self.assertAlmostEqual(reloaded[1][col], rows[1][col], places=5)
+
+    def test_binary_telemetry_packet_round_trip(self):
+        import base64
+
+        sample_rows = [
+            {
+                "t_ms": 20.0 * k,
+                "v_L": 0.15 + 0.01 * k,
+                "v_R": 0.16 + 0.01 * k,
+                "duty_L": 0.42,
+                "duty_R": 0.44,
+                "yaw_rate_deg_s": 5.5,
+                "pose_x": 0.003 * k,
+                "pose_y": 0.0005 * k,
+                "heading": 0.002 * k,
+            }
+            for k in range(5)
+        ]
+        blob = hub_deploy.encode_telemetry_packet(sample_rows)
+        decoded = hub_deploy.decode_telemetry_packet(blob)
+        self.assertEqual(len(decoded), 5)
+        for orig, got in zip(sample_rows, decoded):
+            for col in hub_deploy.TELEMETRY_COLUMNS:
+                self.assertAlmostEqual(orig[col], got[col], places=5)
+
+        b64_line = "TELEMETRY_BIN," + base64.b64encode(blob).decode("ascii")
+        hex_line = "TELEMETRY_BIN," + blob.hex()
+        from_b64 = hub_deploy.parse_telemetry_lines([b64_line])
+        from_hex = hub_deploy.parse_telemetry_lines([hex_line])
+        self.assertEqual(len(from_b64), 5)
+        self.assertEqual(len(from_hex), 5)
+        self.assertAlmostEqual(from_b64[3]["v_L"], sample_rows[3]["v_L"], places=5)
+        self.assertAlmostEqual(from_hex[4]["pose_x"], sample_rows[4]["pose_x"], places=5)
+
+        with self.assertRaises(ValueError):
+            hub_deploy.decode_telemetry_packet(blob[:-3])
+        with self.assertRaises(ValueError):
+            hub_deploy.decode_telemetry_packet(b"BAD!" + blob[4:])
+
 
 class _PassingImmrax:
     """A narrow envelope that passes every gate."""
@@ -330,6 +396,31 @@ class TestPushHubCli(unittest.TestCase):
             self.assertTrue(os.path.exists(mission))
         self.assertEqual(len(calls), 1)
         self.assertEqual(lines, ["POSE,0.1000,0.0000,0.00"])
+
+    def test_push_trajectory_writes_last_run_csv_when_telemetry_path_given(self):
+        def fake_deploy(script, connection="ble", name=None, wait=True,
+                        print_output=True, stream_path=None):
+            return [
+                "TELEM,0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0",
+                "TELEM,20,0.1,0.1,0.3,0.3,0.0,0.002,0.0,0.0",
+                "POSE,0.0020,0.0000,0.00",
+            ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write(tmp, self._approved())
+            mission = os.path.join(tmp, "hub_mission.py")
+            last_run = os.path.join(tmp, "last_run.csv")
+            with patch.object(hub_deploy, "deploy", fake_deploy):
+                hub_deploy.push_trajectory(
+                    path,
+                    mission_module=Path(mission),
+                    telemetry_path=last_run,
+                )
+            self.assertTrue(os.path.exists(last_run))
+            rows = hub_deploy.read_telemetry_csv(last_run)
+            self.assertEqual(len(rows), 2)
+            self.assertAlmostEqual(rows[1]["t_ms"], 20.0)
+            self.assertAlmostEqual(rows[1]["v_L"], 0.1)
 
     def test_an_accepted_failure_is_approved_too(self):
         """A failed plan accepted by --accept-score may drive the hub."""

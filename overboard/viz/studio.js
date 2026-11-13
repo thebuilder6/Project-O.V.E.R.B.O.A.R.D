@@ -103,6 +103,24 @@ const state = {
     /* The band around each mission model: the field's placement uncertainty.
        It is drawn until the operator clicks it off in the key. */
     showPlacement: true,
+    /* Custom keep-out obstacles, live SSE progress, Corner-Box micro-trials,
+       DOB telemetry comparison, and Pybricks 1D overlay (Phase 2). */
+    obstacles: [],
+    interactionForces: [],
+    drawingObstacle: false,
+    obstacleDraftStart: null,
+    obstacleDraftEnd: null,
+    showCustomObstacles: true,
+    progressSource: null,
+    lastProgress: null,
+    cornerBoxTier: null,
+    cornerBoxTrials: [],
+    cornerBoxFit: null,
+    telemetrySamples: [],
+    dobReport: null,
+    showTelemetry: true,
+    pybricksImport: null,
+    showPybricksPath: true,
 };
 
 /* Undo/redo history: a stack of mission snapshots. */
@@ -113,7 +131,8 @@ const SESSION_KEY = 'overboard.studio.session.v1';
 // The canvas overlays the legend switches; they ride in the session too, so a
 // reload does not quietly switch the mat or the envelope back on.
 const OVERLAY_FLAGS = ['showMat', 'showEnvelope', 'showEnvelopeBoxes', 'showPath', 'showRuns',
-    'showSaturation', 'showApex', 'showPlacement'];
+    'showSaturation', 'showApex', 'showPlacement', 'showCustomObstacles',
+    'showTelemetry', 'showPybricksPath'];
 let sessionTimer = null;
 
 /* Camera: pixels per metre plus a device-pixel offset. */
@@ -235,6 +254,9 @@ const CANVAS_LEGEND = [
     { key: 'placement', color: 'rgba(251, 191, 36, 0.7)', label: 'Placement uncertainty', dash: true, toggle: 'showPlacement' },
     { key: 'collision', color: 'rgba(248, 113, 113, 0.95)', label: 'Collision with a mission model' },
     { key: 'failing', color: 'rgba(251, 191, 36, 0.95)', label: 'Failing segment, uncertain collision' },
+    { key: 'customObstacles', color: 'rgba(249, 115, 22, 0.9)', label: 'Custom keep-out obstacle', toggle: 'showCustomObstacles' },
+    { key: 'telemetry', color: '#22d3ee', label: 'Measured robot telemetry path', toggle: 'showTelemetry' },
+    { key: 'pybricks', color: 'rgba(245, 158, 11, 0.9)', label: 'Imported Pybricks 1D path', dash: true, toggle: 'showPybricksPath' },
 ];
 
 /* ------------------------------------------------------------------ api */
@@ -350,7 +372,10 @@ function resultHeadline() {
 /* -------------------------------------------------------------- mission */
 
 function blankWaypoint(x = 0, y = 0, heading = 0) {
-    return { x, y, heading, stop: false, event: '', precision_mode: false, error_threshold: null };
+    return {
+        x, y, heading, stop: false, event: '', precision_mode: false, error_threshold: null,
+        contact_mode: 'none', allow_contact_obstacles: [],
+    };
 }
 
 /* The mission on screen changed. The trajectory that is on the field, if
@@ -376,6 +401,10 @@ function setWaypoints(points) {
             precision_mode: Boolean(point.precision_mode),
             error_threshold: point.error_threshold === undefined || point.error_threshold === null
                 ? null : Number(point.error_threshold),
+            contact_mode: point.contact_mode === 'wall_align' ? 'wall_align' : 'none',
+            allow_contact_obstacles: Array.isArray(point.allow_contact_obstacles)
+                ? point.allow_contact_obstacles.map(String).filter(Boolean)
+                : [],
         };
     });
     state.selected = state.waypoints.length ? 0 : -1;
@@ -400,6 +429,10 @@ function waypointToJson(point) {
     if (point.event) out.event = point.event;
     if (point.precision_mode) out.precision_mode = true;
     if (point.error_threshold !== null) out.error_threshold = point.error_threshold;
+    if (point.contact_mode === 'wall_align') out.contact_mode = 'wall_align';
+    if (Array.isArray(point.allow_contact_obstacles) && point.allow_contact_obstacles.length) {
+        out.allow_contact_obstacles = point.allow_contact_obstacles.slice();
+    }
     return out;
 }
 
@@ -428,6 +461,10 @@ function currentWaypoint() {
    the saved state is compared against. */
 function missionFingerprint(withRobot = true) {
     const parts = { waypoints: state.waypoints.map(waypointToJson) };
+    if (state.obstacles && state.obstacles.length) parts.obstacles = state.obstacles;
+    if (state.interactionForces && state.interactionForces.length) {
+        parts.interaction_forces = state.interactionForces;
+    }
     if (withRobot) {
         const robot = robotFields();
         const fields = {};
@@ -445,6 +482,8 @@ function snapshot() {
         selected: state.selected,
         robot: JSON.parse(JSON.stringify(robotFields())),
         configName: state.configName,
+        obstacles: JSON.parse(JSON.stringify(state.obstacles || [])),
+        interactionForces: JSON.parse(JSON.stringify(state.interactionForces || [])),
     };
 }
 
@@ -454,6 +493,8 @@ function pushHistory() {
     const current = history.stack[history.index];
     const now = snapshot();
     if (current && JSON.stringify(current.waypoints) === JSON.stringify(now.waypoints)
+        && JSON.stringify(current.obstacles || []) === JSON.stringify(now.obstacles || [])
+        && JSON.stringify(current.interactionForces || []) === JSON.stringify(now.interactionForces || [])
         && JSON.stringify(current.robot) === JSON.stringify(now.robot)) {
         return;
     }
@@ -468,6 +509,10 @@ function pushHistory() {
 function applySnapshot(snap) {
     state.waypoints = JSON.parse(JSON.stringify(snap.waypoints));
     state.selected = Math.min(snap.selected, state.waypoints.length - 1);
+    if (snap.obstacles) state.obstacles = JSON.parse(JSON.stringify(snap.obstacles));
+    if (snap.interactionForces) {
+        state.interactionForces = JSON.parse(JSON.stringify(snap.interactionForces));
+    }
     if (snap.robot) {
         setRobotFields(JSON.parse(JSON.stringify(snap.robot)));
         state.configName = snap.configName || state.configName;
@@ -477,6 +522,7 @@ function applySnapshot(snap) {
     }
     markMissionChanged();
     renderAll();
+    if (typeof renderObstacleList === 'function') renderObstacleList();
     draw();
     scheduleSessionSave();
 }
@@ -517,6 +563,8 @@ function saveSession() {
             configName: state.configName,
             configEdited: state.configEdited,
             scoring: state.missionScoring,
+            obstacles: state.obstacles || [],
+            interactionForces: state.interactionForces || [],
             options: collectOptions(),
             hubConn: state.hubConn,
             hubName: state.hubName,
@@ -557,7 +605,11 @@ function applyOptionsToForm(options) {
     if (options.candidates !== undefined) el('opt-candidates').value = options.candidates;
     if (options.force_weight !== undefined) el('opt-force-weight').value = options.force_weight;
     if (options.propagation !== undefined) {
-        el('opt-propagation').value = options.propagation === 'tick' ? 'tick' : 'plant';
+        el('opt-propagation').value = ['tick', 'pybricks_1d'].indexOf(options.propagation) >= 0
+            ? options.propagation : 'plant';
+    }
+    if (options.avoid_obstacles !== undefined && el('opt-avoid-obstacles')) {
+        el('opt-avoid-obstacles').checked = Boolean(options.avoid_obstacles);
     }
     if (options.validate !== undefined) el('opt-validate').checked = options.validate;
     if (options.envelope_limit !== undefined) {
@@ -614,7 +666,15 @@ function missionDocument() {
         if (scoring[key] !== undefined && scoring[key] !== null) clean[key] = scoring[key];
     });
     const waypoints = state.waypoints.map(waypointToJson);
-    return Object.keys(clean).length ? { waypoints, scoring: clean } : waypoints;
+    const hasScoring = Object.keys(clean).length > 0;
+    const hasObstacles = Array.isArray(state.obstacles) && state.obstacles.length > 0;
+    const hasForces = Array.isArray(state.interactionForces) && state.interactionForces.length > 0;
+    if (!hasScoring && !hasObstacles && !hasForces) return waypoints;
+    const doc = { waypoints };
+    if (hasScoring) doc.scoring = clean;
+    if (hasObstacles) doc.obstacles = state.obstacles.slice();
+    if (hasForces) doc.interaction_forces = state.interactionForces.slice();
+    return doc;
 }
 
 function downloadMission() {
@@ -940,7 +1000,8 @@ function renderValidationReport(report) {
            a property of the propagation, so the model belongs next to the
            number (KI-049). */
         const model = entry.propagation === 'tick'
-            ? 'closed-loop tick map' : 'open-loop plant';
+            ? 'closed-loop tick map'
+            : (entry.propagation === 'pybricks_1d' ? 'Pybricks 1D decoupled PID' : 'open-loop plant');
         chip.title = `${entry.style || 'baseline'}, ${timing}, `
             + `weight ${entry.accuracy_weight === null ? '-' : entry.accuracy_weight}`
             + (entry.envelope_cm === null || entry.envelope_cm === undefined
@@ -1013,7 +1074,9 @@ function renderValidationReport(report) {
     const propagation = candidate.propagation || report.propagation || 'plant';
     notes.push(propagation === 'tick'
         ? 'the envelope is the closed-loop tick map\'s tube: the feedback contracts it'
-        : 'the envelope is the open-loop plant\'s tube: the controller is outside it');
+        : (propagation === 'pybricks_1d'
+            ? 'the envelope uses the Pybricks 1D decoupled PID rollout (zero cross-track correction)'
+            : 'the envelope is the open-loop plant\'s tube: the controller is outside it'));
     if (candidate.tracking_cm !== null && candidate.tracking_cm !== undefined) {
         notes.push(`the robot tracked the path to within ${candidate.tracking_cm.toFixed(2)} cm `
             + `(the limit is 0.50 cm)`);
@@ -1053,6 +1116,8 @@ function collectReportData() {
             name: el('mission-name').value,
             waypoints: state.waypoints.map(waypointToJson),
             scoring: state.missionScoring || {},
+            obstacles: state.obstacles || [],
+            interaction_forces: state.interactionForces || [],
         },
         robot: {
             name: state.configName,
@@ -1178,6 +1243,8 @@ function collectProject() {
             name: el('mission-name').value,
             waypoints: state.waypoints.map(waypointToJson),
             scoring: state.missionScoring || {},
+            obstacles: state.obstacles || [],
+            interaction_forces: state.interactionForces || [],
         },
         robot: {
             name: state.configName,
@@ -1229,7 +1296,13 @@ function openProjectFile(file) {
         }
         try {
             if (data.mission && Array.isArray(data.mission.waypoints)) {
+                state.missionScoring = data.mission.scoring && typeof data.mission.scoring === 'object'
+                    ? data.mission.scoring : {};
+                state.obstacles = Array.isArray(data.mission.obstacles) ? data.mission.obstacles : [];
+                state.interactionForces = Array.isArray(data.mission.interaction_forces)
+                    ? data.mission.interaction_forces : [];
                 setWaypoints(data.mission.waypoints);
+                if (typeof renderObstacleList === 'function') renderObstacleList();
                 el('mission-name').value = data.mission.name || 'mission';
             }
             if (data.robot && data.robot.config) {
@@ -1336,6 +1409,9 @@ function renderPushResult(job) {
     // The poses come first: the summary is built from them, so it has to
     // read them after they are stored and not before.
     state.measuredPoses = result.poses || [];
+    state.telemetrySamples = Array.isArray(result.telemetry) ? result.telemetry : [];
+    state.dobReport = result.dob_report || result.dob || null;
+    if (typeof renderDobBlock === 'function') renderDobBlock();
 
     const summary = pushSummary();
     if (summary) {
@@ -2266,8 +2342,10 @@ function envelopeModelName() {
         && state.reportCandidate < report.candidates.length
         ? state.reportCandidate : (report.selected || 1) - 1;
     const candidate = report.candidates[index] || report.candidates[0] || {};
-    return (candidate.propagation || report.propagation) === 'tick'
-        ? 'Closed-Loop Tick' : 'Plant';
+    const prop = candidate.propagation || report.propagation;
+    if (prop === 'tick') return 'Closed-Loop Tick';
+    if (prop === 'pybricks_1d') return 'Pybricks 1D PID';
+    return 'Plant';
 }
 
 function updateLegendLabels() {
@@ -2425,6 +2503,10 @@ function legendVisibility() {
             && field.placement_uncertainty_m > 0),
         collision: state.collisions.length > 0,
         failing: state.failingSegments.size > 0 || state.worstSegment >= 0,
+        customObstacles: Array.isArray(state.obstacles) && state.obstacles.length > 0,
+        telemetry: Array.isArray(state.telemetrySamples) && state.telemetrySamples.length > 0,
+        pybricks: Boolean(state.pybricksImport && Array.isArray(state.pybricksImport.samples)
+            && state.pybricksImport.samples.length > 0),
     };
 }
 
@@ -2631,11 +2713,10 @@ function drawGhostPath() {
 /* ------------------------------------------------- what to try next */
 
 /* When a validation fails, name the lever the measurements point at and
- * offer to pull it: the tube's model for an envelope failure, the gradient
- * polish for a tracking error just over the gate, the soft force weight for
- * a force or slip failure, and the accuracy weight for a rough profile. The
- * timing model is not a lever any more - the planner uses the per-segment
- * model for every candidate. */
+ * offer to pull it: the tube's model for an envelope failure, the soft force
+ * weight for a force or slip failure, and the accuracy weight for a rough
+ * profile. The timing model is not a lever any more - the planner uses the
+ * per-segment model for every candidate. */
 function suggestFixes(report) {
     const fixes = [];
     if (!report || !report.candidates || !report.candidates.length) return fixes;
@@ -3149,6 +3230,7 @@ function renderWaypointList() {
         if (point.stop) tags.push('stop');
         if (point.event) tags.push(point.event);
         if (point.precision_mode) tags.push('precision');
+        if (point.contact_mode === 'wall_align') tags.push('wall-align');
         // Built from text nodes, not from an HTML string: the event name is
         // free text from the editor or from a mission file, and a file can
         // carry anything.
@@ -3190,6 +3272,13 @@ function renderEditor() {
     el('wp-precision').checked = point.precision_mode;
     el('wp-threshold').value = point.error_threshold === null
         ? '' : (point.error_threshold * 100).toFixed(2);
+    if (el('wp-contact-mode')) {
+        el('wp-contact-mode').value = point.contact_mode === 'wall_align' ? 'wall_align' : 'none';
+    }
+    if (el('wp-allow-contact')) {
+        el('wp-allow-contact').value = Array.isArray(point.allow_contact_obstacles)
+            ? point.allow_contact_obstacles.join(', ') : '';
+    }
 }
 
 /* The Waypoint tab carries a mark when something is selected, so the
@@ -3641,6 +3730,7 @@ function collectOptions() {
         force_weight: Number(el('opt-force-weight').value),
         propagation: el('opt-propagation').value,
         validate: el('opt-validate').checked,
+        avoid_obstacles: el('opt-avoid-obstacles') ? el('opt-avoid-obstacles').checked : false,
         /* The page asks in cm, the command line takes metres. */
         envelope_limit: Number(el('opt-envelope-limit').value) / 100,
         /* What the tube may grow per metre travelled: 0 keeps the limit
@@ -3697,6 +3787,123 @@ function clearTrajectory() {
     el('playback').value = 0;
     el('btn-play').textContent = 'Play';
     updatePlaybackLabel();
+}
+
+const PROGRESS_STAGES = [
+    { key: 'seeding', label: '1. Seed' },
+    { key: 'solve', label: '2. Solve' },
+    { key: 'audit_cpu', label: '3. Audit' },
+    { key: 'reachability_immrax', label: '4. Reach' },
+    { key: 'scoring', label: '5. Score' },
+];
+
+function renderSolveProgress(progress) {
+    const box = el('solve-progress');
+    if (!box || !progress) return;
+    box.hidden = false;
+    state.lastProgress = progress;
+    const pct = Math.max(0, Math.min(100, Number(progress.overall_percent) || 0));
+    const fill = el('progress-fill');
+    const track = el('progress-track');
+    if (fill) fill.style.width = `${pct.toFixed(1)}%`;
+    if (track) track.setAttribute('aria-valuenow', String(Math.round(pct)));
+
+    const pill = el('progress-stage-pill');
+    if (pill) {
+        const label = progress.stage_label || progress.stage || 'Solving';
+        const idx = Number(progress.stage_index) || 1;
+        const tot = Number(progress.stage_total) || PROGRESS_STAGES.length;
+        pill.textContent = `${label} (${idx}/${tot})`;
+    }
+    const cand = el('progress-candidate');
+    if (cand) {
+        const ci = Number(progress.candidate_index);
+        const ct = Number(progress.candidate_total);
+        cand.textContent = ci > 0 && ct > 0 ? `Candidate ${ci}/${ct}` : `${pct.toFixed(0)}%`;
+    }
+    const etaEl = el('progress-eta');
+    if (etaEl) {
+        const eta = Number(progress.eta_s);
+        const elapsed = Number(progress.elapsed_s);
+        if (Number.isFinite(eta) && eta > 0) {
+            etaEl.textContent = `ETA ${eta.toFixed(1)}s`;
+        } else if (Number.isFinite(elapsed) && elapsed >= 0) {
+            etaEl.textContent = `${elapsed.toFixed(1)}s`;
+        } else {
+            etaEl.textContent = '';
+        }
+    }
+    const stagesBox = el('progress-stages');
+    if (stagesBox) {
+        const currentIndex = Math.max(0, PROGRESS_STAGES.findIndex((s) => s.key === progress.stage));
+        stagesBox.innerHTML = '';
+        PROGRESS_STAGES.forEach((stage, i) => {
+            const seg = document.createElement('span');
+            seg.className = 'progress-stage-seg'
+                + (i < currentIndex ? ' done' : (i === currentIndex ? ' active' : ''));
+            seg.textContent = stage.label;
+            stagesBox.appendChild(seg);
+        });
+    }
+    const detailEl = el('progress-detail');
+    if (detailEl) {
+        const parts = [];
+        if (progress.detail) parts.push(progress.detail);
+        if (progress.iter !== null && progress.iter !== undefined) parts.push(`iter ${progress.iter}`);
+        if (Number.isFinite(Number(progress.cost))) parts.push(`cost ${Number(progress.cost).toFixed(3)}`);
+        detailEl.textContent = parts.join(' - ');
+    }
+}
+
+function stopProgressStream(hide = false) {
+    if (state.progressSource) {
+        try {
+            state.progressSource.close();
+        } catch (err) {
+            // EventSource already closed.
+        }
+        state.progressSource = null;
+    }
+    if (hide && el('solve-progress')) {
+        el('solve-progress').hidden = true;
+    }
+}
+
+function startProgressStream(jobId) {
+    stopProgressStream(false);
+    if (!jobId) return;
+    renderSolveProgress({
+        stage: 'seeding',
+        stage_index: 1,
+        stage_total: 5,
+        stage_label: 'Seeding trajectory candidates',
+        overall_percent: 2,
+        elapsed_s: 0,
+    });
+    if (typeof EventSource === 'undefined') return;
+    try {
+        const es = new EventSource(`/api/jobs/${encodeURIComponent(jobId)}/progress?stream=1`);
+        state.progressSource = es;
+        es.onmessage = (event) => {
+            try {
+                const payload = JSON.parse(event.data);
+                if (payload) renderSolveProgress(payload);
+            } catch (parseErr) {
+                // Ignore malformed keepalive chunk.
+            }
+        };
+        es.addEventListener('done', () => {
+            stopProgressStream(false);
+        });
+        es.onerror = () => {
+            // Fallback polling reads job.progress without losing updates.
+            if (state.progressSource === es && es.readyState === 2) {
+                state.progressSource = null;
+            }
+        };
+    } catch (err) {
+        // SSE unsupported or blocked; polling fallback covers progress.
+    }
 }
 
 async function solve() {
@@ -3767,8 +3974,10 @@ async function solve() {
             }),
         });
         state.jobId = job.id;
+        startProgressStream(state.jobId);
         pollJob();
     } catch (err) {
+        stopProgressStream(true);
         setBusy(false);
         setStatus(err.message, 'error');
         setResultStatus('error', 'Failed', err.message);
@@ -3791,6 +4000,7 @@ function pollJob() {
                 /* A validated run writes each path as it is solved, before
                    its check and before the rescue round: draw them so the
                    field is not empty while the minutes pass. */
+                if (job.progress) renderSolveProgress(job.progress);
                 const paths = (job.result && job.result.candidates) || [];
                 if (paths.length !== state.candidatePaths.length) {
                     state.candidatePaths = paths;
@@ -3800,6 +4010,7 @@ function pollJob() {
                 pollJob();
                 return;
             }
+            stopProgressStream(true);
             setBusy(false);
             /* Every candidate the run solved, paths included. A failed
                validation still wrote them, and that is exactly when the
@@ -3912,6 +4123,7 @@ function pollJob() {
                 pollJob();
                 return;
             }
+            stopProgressStream(true);
             setBusy(false);
             setStatus(err.message, 'error');
             toast(err.message, true);
@@ -3930,6 +4142,13 @@ function setBusy(busy) {
  * reachability check - which is where the time goes on a long mission, not
  * the solve. */
 function solveProgressText(job) {
+    if (job.progress && job.progress.stage_label) {
+        const pct = Number.isFinite(Number(job.progress.overall_percent))
+            ? `${Math.round(Number(job.progress.overall_percent))}%` : '';
+        const pieces = [job.progress.stage_label, pct];
+        if (job.progress.detail) pieces.push(job.progress.detail);
+        return pieces.filter(Boolean).join(' - ');
+    }
     const log = job.log || [];
     let stage = '';
     let candidate = '';
@@ -4066,6 +4285,7 @@ function drawNow() {
     drawFieldEdges();
     drawGrid();
     drawObstacles();
+    drawCustomObstacles();
 
     if (state.showPath && state.waypoints.length > 1) {
         // Segment by segment, so a segment that failed validation stands out.
@@ -4092,9 +4312,11 @@ function drawNow() {
     /* The other candidates go under the ribbon, so the exported plan stays
        the thing the eye lands on. */
     drawCandidates();
+    drawPybricksOverlay();
     if (state.trajectory) {
         drawTrajectory(state.trajectory, ratio);
     }
+    drawTelemetryPath();
     /* The envelope goes on top of the ribbon, not under it: the tube is a few
        millimetres wide (0.2 cm on the tick map), and under the ribbon's halo
        it disappeared altogether. */
@@ -4652,9 +4874,104 @@ function drawWaypoints() {
     });
 }
 
+/* Draw custom user keep-out obstacles, the active drag box preview, telemetry,
+   and any imported Pybricks 1D path. */
+function drawCustomObstacles() {
+    const ratio = window.devicePixelRatio || 1;
+    if (state.showCustomObstacles && Array.isArray(state.obstacles)) {
+        state.obstacles.forEach((obs) => {
+            const x = Number(obs.x ?? obs.x_m) || 0;
+            const y = Number(obs.y ?? obs.y_m) || 0;
+            const wM = Number(obs.width ?? obs.w_m) || 0.1;
+            const hM = Number(obs.length ?? obs.h_m) || 0.1;
+            const marginM = Number(obs.margin ?? obs.margin_m) || 0;
+            const tl = worldToScreen(x - wM / 2, y + hM / 2);
+            const wPx = wM * camera.scale;
+            const hPx = hM * camera.scale;
+            const padPx = marginM * camera.scale;
+            ctx.save();
+            if (padPx > 0) {
+                ctx.setLineDash([4 * ratio, 4 * ratio]);
+                ctx.strokeStyle = 'rgba(249, 115, 22, 0.55)';
+                ctx.lineWidth = 1.2 * ratio;
+                ctx.strokeRect(tl.x - padPx, tl.y - padPx, wPx + 2 * padPx, hPx + 2 * padPx);
+                ctx.setLineDash([]);
+            }
+            ctx.fillStyle = 'rgba(249, 115, 22, 0.22)';
+            ctx.strokeStyle = 'rgba(249, 115, 22, 0.92)';
+            ctx.lineWidth = 2 * ratio;
+            ctx.fillRect(tl.x, tl.y, wPx, hPx);
+            ctx.strokeRect(tl.x, tl.y, wPx, hPx);
+            const title = obs.name || obs.id || 'keep-out';
+            ctx.font = `${10 * ratio}px system-ui, sans-serif`;
+            ctx.fillStyle = '#fdba74';
+            ctx.fillText(title, tl.x + 4 * ratio, tl.y + 12 * ratio);
+            ctx.restore();
+        });
+    }
+    if (state.drawingObstacle && state.obstacleDraftStart && state.obstacleDraftEnd) {
+        const x0 = Math.min(state.obstacleDraftStart.x, state.obstacleDraftEnd.x);
+        const y0 = Math.min(state.obstacleDraftStart.y, state.obstacleDraftEnd.y);
+        const x1 = Math.max(state.obstacleDraftStart.x, state.obstacleDraftEnd.x);
+        const y1 = Math.max(state.obstacleDraftStart.y, state.obstacleDraftEnd.y);
+        const tl = worldToScreen(x0, y1);
+        ctx.save();
+        ctx.setLineDash([5 * ratio, 4 * ratio]);
+        ctx.fillStyle = 'rgba(249, 115, 22, 0.16)';
+        ctx.strokeStyle = '#fb923c';
+        ctx.lineWidth = 2 * ratio;
+        ctx.fillRect(tl.x, tl.y, (x1 - x0) * camera.scale, (y1 - y0) * camera.scale);
+        ctx.strokeRect(tl.x, tl.y, (x1 - x0) * camera.scale, (y1 - y0) * camera.scale);
+        ctx.restore();
+    }
+}
+
+function drawTelemetryPath() {
+    if (!state.showTelemetry || !Array.isArray(state.telemetrySamples)
+        || state.telemetrySamples.length < 2) {
+        return;
+    }
+    const ratio = window.devicePixelRatio || 1;
+    ctx.save();
+    ctx.strokeStyle = '#22d3ee';
+    ctx.lineWidth = 2.2 * ratio;
+    ctx.beginPath();
+    state.telemetrySamples.forEach((sample, idx) => {
+        const x = Number(sample.x ?? sample.x_m ?? 0);
+        const y = Number(sample.y ?? sample.y_m ?? 0);
+        const pt = worldToScreen(x, y);
+        if (idx === 0) ctx.moveTo(pt.x, pt.y);
+        else ctx.lineTo(pt.x, pt.y);
+    });
+    ctx.stroke();
+    ctx.restore();
+}
+
+function drawPybricksOverlay() {
+    if (!state.showPybricksPath || !state.pybricksImport
+        || !Array.isArray(state.pybricksImport.samples)
+        || state.pybricksImport.samples.length < 2) {
+        return;
+    }
+    const ratio = window.devicePixelRatio || 1;
+    ctx.save();
+    ctx.setLineDash([7 * ratio, 5 * ratio]);
+    ctx.strokeStyle = 'rgba(245, 158, 11, 0.9)';
+    ctx.lineWidth = 2.4 * ratio;
+    ctx.beginPath();
+    state.pybricksImport.samples.forEach((sample, idx) => {
+        const pt = worldToScreen(Number(sample.x) || 0, Number(sample.y) || 0);
+        if (idx === 0) ctx.moveTo(pt.x, pt.y);
+        else ctx.lineTo(pt.x, pt.y);
+    });
+    ctx.stroke();
+    ctx.restore();
+}
+
 /* A stop is a square, an event a diamond, both with their name next to them. */
 function drawWaypointBadges(point, p, ratio) {
-    if (!point.stop && !point.event) return;
+    const isWall = point.contact_mode === 'wall_align';
+    if (!point.stop && !point.event && !isWall) return;
     const above = p.y - 24 * ratio;
     ctx.save();
     if (point.stop) {
@@ -4673,11 +4990,20 @@ function drawWaypointBadges(point, p, ratio) {
         ctx.closePath();
         ctx.fill();
     }
+    if (isWall) {
+        ctx.strokeStyle = '#fbbf24';
+        ctx.lineWidth = 2.5 * ratio;
+        ctx.beginPath();
+        ctx.moveTo(p.x - 8 * ratio, above - 7 * ratio);
+        ctx.lineTo(p.x + 8 * ratio, above - 7 * ratio);
+        ctx.stroke();
+    }
     const labels = [];
     if (point.stop) labels.push('stop');
     if (point.event) labels.push(point.event);
+    if (isWall) labels.push('wall');
     ctx.font = `bold ${10 * ratio}px system-ui, sans-serif`;
-    ctx.fillStyle = point.event ? '#f9a8d4' : '#7dd3fc';
+    ctx.fillStyle = isWall ? '#fde68a' : (point.event ? '#f9a8d4' : '#7dd3fc');
     ctx.textAlign = 'left';
     ctx.fillText(labels.join(' '), p.x + 11 * ratio, above + 4 * ratio);
     ctx.textAlign = 'start';
@@ -4785,6 +5111,19 @@ canvas.addEventListener('pointerdown', (event) => {
     const ratio = window.devicePixelRatio || 1;
     const sx = event.offsetX * ratio;
     const sy = event.offsetY * ratio;
+    if (state.drawingObstacle) {
+        const world = screenToWorld(sx, sy);
+        state.obstacleDraftStart = world;
+        state.obstacleDraftEnd = world;
+        drag = { kind: 'obstacle', moved: false };
+        try {
+            canvas.setPointerCapture(event.pointerId);
+        } catch (err) {
+            // Synthetic or already released pointers cannot be captured.
+        }
+        draw();
+        return;
+    }
     const index = hitTest(sx, sy);
     if (index >= 0) {
         state.selected = index;
@@ -4825,7 +5164,10 @@ canvas.addEventListener('pointermove', (event) => {
     }
     const sx = event.offsetX * ratio;
     const sy = event.offsetY * ratio;
-    if (drag.kind === 'pan') {
+    if (drag.kind === 'obstacle') {
+        state.obstacleDraftEnd = screenToWorld(sx, sy);
+        drag.moved = true;
+    } else if (drag.kind === 'pan') {
         camera.offsetX = drag.offsetX + (sx - drag.sx);
         camera.offsetY = drag.offsetY + (sy - drag.sy);
         if (Math.hypot(sx - drag.sx, sy - drag.sy) > 3) drag.moved = true;
@@ -4852,6 +5194,41 @@ canvas.addEventListener('pointerleave', () => {
 });
 
 canvas.addEventListener('pointerup', () => {
+    if (drag && drag.kind === 'obstacle') {
+        const a = state.obstacleDraftStart;
+        const b = state.obstacleDraftEnd;
+        state.obstacleDraftStart = null;
+        state.obstacleDraftEnd = null;
+        state.drawingObstacle = false;
+        if (el('btn-draw-obstacle')) el('btn-draw-obstacle').textContent = 'Draw box on field';
+        canvas.style.cursor = '';
+        if (a && b) {
+            const width = Math.abs(b.x - a.x);
+            const length = Math.abs(b.y - a.y);
+            if (width >= 0.01 && length >= 0.01) {
+                const idx = state.obstacles.length + 1;
+                const name = (el('obs-name') && el('obs-name').value.trim()) || `obs_${idx}`;
+                const margin = Math.max(0, Number(el('obs-margin') && el('obs-margin').value) || 0.01);
+                state.obstacles.push({
+                    id: name.toLowerCase().replace(/[^a-z0-9_-]+/g, '_'),
+                    name,
+                    kind: 'rect',
+                    x: Math.round(((a.x + b.x) / 2) * 1000) / 1000,
+                    y: Math.round(((a.y + b.y) / 2) * 1000) / 1000,
+                    width: Math.round(width * 1000) / 1000,
+                    length: Math.round(length * 1000) / 1000,
+                    margin: Math.round(margin * 1000) / 1000,
+                });
+                if (typeof renderObstacleList === 'function') renderObstacleList();
+                markMissionChanged();
+                pushHistory();
+                scheduleSessionSave();
+            }
+        }
+        drag = null;
+        draw();
+        return;
+    }
     if (drag && drag.kind === 'waypoint' && drag.moved) {
         // One history entry per drag, not one per mouse move.
         updatePathSummary();
@@ -5014,6 +5391,19 @@ el('wp-threshold').addEventListener('input', (e) => {
     updateField('error_threshold', value);
 });
 el('wp-threshold').addEventListener('change', () => pushHistory());
+if (el('wp-contact-mode')) {
+    el('wp-contact-mode').addEventListener('change', (e) => {
+        updateField('contact_mode', e.target.value === 'wall_align' ? 'wall_align' : 'none');
+        pushHistory();
+    });
+}
+if (el('wp-allow-contact')) {
+    el('wp-allow-contact').addEventListener('change', (e) => {
+        const list = e.target.value.split(',').map((s) => s.trim()).filter(Boolean);
+        updateField('allow_contact_obstacles', list);
+        pushHistory();
+    });
+}
 el('wp-x').addEventListener('change', () => pushHistory());
 el('wp-y').addEventListener('change', () => pushHistory());
 el('wp-heading').addEventListener('change', () => pushHistory());
@@ -5330,7 +5720,11 @@ async function restoreMission(sha) {
             body: JSON.stringify({ name: el('mission-name').value, sha }),
         });
         state.missionScoring = payload.scoring || {};
+        state.obstacles = Array.isArray(payload.obstacles) ? payload.obstacles : [];
+        state.interactionForces = Array.isArray(payload.interaction_forces)
+            ? payload.interaction_forces : [];
         setWaypoints(payload.waypoints);
+        if (typeof renderObstacleList === 'function') renderObstacleList();
         renderHistory(payload.history || []);
         toast('Restored that version.');
     } catch (err) {
@@ -5341,11 +5735,18 @@ async function restoreMission(sha) {
 function loadMissionDocument(data) {
     if (Array.isArray(data)) {
         state.missionScoring = {};
+        state.obstacles = [];
+        state.interactionForces = [];
+        if (typeof renderObstacleList === 'function') renderObstacleList();
         return data;
     }
     if (data && Array.isArray(data.waypoints)) {
         state.missionScoring = data.scoring && typeof data.scoring === 'object'
             ? data.scoring : {};
+        state.obstacles = Array.isArray(data.obstacles) ? data.obstacles : [];
+        state.interactionForces = Array.isArray(data.interaction_forces)
+            ? data.interaction_forces : [];
+        if (typeof renderObstacleList === 'function') renderObstacleList();
         return data.waypoints;
     }
     throw new Error('A mission file must contain waypoints.');
@@ -5418,7 +5819,7 @@ el('opt-validate').addEventListener('change', () => {
 
 ['opt-samples', 'opt-accuracy', 'opt-candidates', 'opt-export', 'opt-controller-dt',
  'opt-force-weight', 'opt-propagation', 'opt-fast-polish', 'opt-best-effort',
- 'opt-envelope-limit', 'opt-envelope-limit-per-metre',
+ 'opt-avoid-obstacles', 'opt-envelope-limit', 'opt-envelope-limit-per-metre',
  'opt-score-profile', 'opt-target-time', 'opt-max-time', 'opt-jerk-target',
  'opt-jerk-max', 'opt-accept-score']
     .forEach((id) => el(id).addEventListener('change', () => {
@@ -5435,6 +5836,679 @@ el('opt-auto-mesh').addEventListener('change', () => {
 el('mission-name').addEventListener('input', scheduleSessionSave);
 
 window.addEventListener('resize', () => { resize(); drawPlot(); });
+
+/* ------------------------------------------- custom keep-out obstacles (2.1) */
+
+function renderObstacleList() {
+    const list = el('obstacle-list');
+    if (!list) return;
+    list.innerHTML = '';
+    const items = state.obstacles || [];
+    if (!items.length) {
+        const hint = document.createElement('p');
+        hint.className = 'hint';
+        hint.textContent = 'No custom keep-out obstacles on the field.';
+        list.appendChild(hint);
+        return;
+    }
+    items.forEach((obs, idx) => {
+        const row = document.createElement('div');
+        row.className = 'obstacle-row';
+        const label = document.createElement('span');
+        const name = obs.name || obs.id || `obs_${idx + 1}`;
+        const x = Number(obs.x ?? obs.x_m ?? 0).toFixed(2);
+        const y = Number(obs.y ?? obs.y_m ?? 0).toFixed(2);
+        const w = Number(obs.width ?? obs.w_m ?? 0.1).toFixed(2);
+        const l = Number(obs.length ?? obs.h_m ?? 0.1).toFixed(2);
+        const m = Number(obs.margin ?? obs.margin_m ?? 0).toFixed(2);
+        label.textContent = `${name} (${x}, ${y}) ${w}x${l}m +${m}m`;
+        const del = document.createElement('button');
+        del.type = 'button';
+        del.className = 'btn small';
+        del.textContent = 'Remove';
+        del.addEventListener('click', () => {
+            state.obstacles.splice(idx, 1);
+            renderObstacleList();
+            markMissionChanged();
+            pushHistory();
+            scheduleSessionSave();
+            draw();
+        });
+        row.appendChild(label);
+        row.appendChild(del);
+        list.appendChild(row);
+    });
+}
+
+function addObstacleFromForm() {
+    const idx = (state.obstacles || []).length + 1;
+    const name = (el('obs-name') && el('obs-name').value.trim()) || `obs_${idx}`;
+    const x = Number(el('obs-x') && el('obs-x').value);
+    const y = Number(el('obs-y') && el('obs-y').value);
+    const width = Number(el('obs-width') && el('obs-width').value);
+    const length = Number(el('obs-length') && el('obs-length').value);
+    const margin = Math.max(0, Number(el('obs-margin') && el('obs-margin').value) || 0);
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !(width > 0) || !(length > 0)) {
+        toast('Give valid obstacle coordinates and positive width/length.', true);
+        return;
+    }
+    state.obstacles.push({
+        id: name.toLowerCase().replace(/[^a-z0-9_-]+/g, '_'),
+        name,
+        kind: 'rect',
+        x,
+        y,
+        width,
+        length,
+        margin,
+    });
+    renderObstacleList();
+    markMissionChanged();
+    pushHistory();
+    scheduleSessionSave();
+    draw();
+}
+
+function toggleDrawObstacle() {
+    state.drawingObstacle = !state.drawingObstacle;
+    state.obstacleDraftStart = null;
+    state.obstacleDraftEnd = null;
+    if (el('btn-draw-obstacle')) {
+        el('btn-draw-obstacle').textContent = state.drawingObstacle
+            ? 'Cancel box draw' : 'Draw box on field';
+    }
+    canvas.style.cursor = state.drawingObstacle ? 'crosshair' : '';
+    if (state.drawingObstacle) {
+        toast('Drag across the field canvas to place a keep-out box.');
+    }
+    draw();
+}
+
+function clearCustomObstacles() {
+    state.obstacles = [];
+    state.drawingObstacle = false;
+    state.obstacleDraftStart = null;
+    state.obstacleDraftEnd = null;
+    if (el('btn-draw-obstacle')) el('btn-draw-obstacle').textContent = 'Draw box on field';
+    renderObstacleList();
+    markMissionChanged();
+    pushHistory();
+    scheduleSessionSave();
+    draw();
+}
+
+/* ------------------------------------------- corner-box zero-tape sysid (2.2) */
+
+function applyCornerBoxResponse(res, fallbackTier) {
+    const tierStatus = res.tier_status || {};
+    const inferredTier = res.tier
+        ?? tierStatus.tier
+        ?? (tierStatus.tier_2_ready ? 2 : (tierStatus.tier_1_ready ? 1 : fallbackTier));
+    if (inferredTier !== null && inferredTier !== undefined) {
+        state.cornerBoxTier = inferredTier;
+    }
+    const rawList = Array.isArray(res.trials) ? res.trials
+        : (Array.isArray(res.audits) ? res.audits : null);
+    if (rawList) {
+        state.cornerBoxTrials = rawList;
+    }
+    if (res.fit || res.fit_note) {
+        state.cornerBoxFit = Object.assign({}, res.fit || {},
+            res.fit_note ? { fit_note: res.fit_note } : {});
+    }
+}
+
+function renderCornerBoxTrials() {
+    const badge = el('cb-tier-badge');
+    const summary = el('cb-tier-summary');
+    const list = el('cb-trials-list');
+    const facts = el('cb-fit-facts');
+    if (badge) {
+        badge.textContent = state.cornerBoxTier ? `Tier ${state.cornerBoxTier}` : 'Not calibrated';
+        badge.className = `badge ${state.cornerBoxTier ? 'ok' : ''}`.trim();
+    }
+    if (summary) {
+        summary.textContent = state.cornerBoxTier
+            ? `Corner-Box Tier ${state.cornerBoxTier} complete (${(state.cornerBoxTrials || []).length} trials).`
+            : 'Run Tier 1 (T1-T3, ~45 s) in a 300x300 mm mat corner, or expand to Tier 2 (T1-T5, ~90 s).';
+    }
+    if (list) {
+        list.innerHTML = '';
+        (state.cornerBoxTrials || []).forEach((trial) => {
+            const anomalies = Array.isArray(trial.anomalies) ? trial.anomalies
+                : (Array.isArray(trial.reasons) ? trial.reasons
+                    : (trial.anomaly ? [trial.anomaly] : []));
+            const ok = trial.ok !== undefined ? Boolean(trial.ok) : anomalies.length === 0;
+            const card = document.createElement('div');
+            card.className = `cb-trial-card ${ok ? 'ok' : 'warn'}`;
+            const head = document.createElement('div');
+            head.className = 'row between';
+            const title = document.createElement('strong');
+            title.textContent = trial.label || trial.test || trial.trial_id || trial.id || 'Trial';
+            const tag = document.createElement('span');
+            tag.className = `badge ${ok ? 'ok' : 'warn'}`;
+            tag.textContent = anomalies.length ? anomalies.join(', ') : (ok ? 'OK' : 'WARN');
+            head.appendChild(title);
+            head.appendChild(tag);
+            card.appendChild(head);
+
+            if (trial.detail || trial.summary || trial.status) {
+                const info = document.createElement('div');
+                info.className = 'hint';
+                info.textContent = trial.detail || trial.summary || trial.status;
+                card.appendChild(info);
+            }
+            const trialKey = trial.trial_id || trial.id || trial.test;
+            if (trialKey) {
+                const actions = document.createElement('div');
+                actions.className = 'row';
+                const retry = document.createElement('button');
+                retry.type = 'button';
+                retry.className = 'btn small';
+                retry.textContent = 'Retry Trial';
+                retry.addEventListener('click', () => retryCornerBoxTrial(trialKey));
+                actions.appendChild(retry);
+                card.appendChild(actions);
+            }
+            list.appendChild(card);
+        });
+    }
+    if (facts) {
+        facts.innerHTML = '';
+        const fit = state.cornerBoxFit;
+        if (fit) {
+            const rows = [];
+            if (fit.tier !== undefined) rows.push(['Tier', `Tier ${fit.tier}`]);
+            const gain = fit.gain_scale ?? (fit.straight && fit.straight.gain);
+            const wheel = fit.wheel_radius_scale ?? fit.wheel_scale;
+            const track = fit.track_width_scale ?? fit.track_scale;
+            if (Number.isFinite(Number(gain))) rows.push(['Motor gain', Number(gain).toFixed(4)]);
+            if (Number.isFinite(Number(wheel))) rows.push(['Wheel scale', Number(wheel).toFixed(4)]);
+            if (Number.isFinite(Number(track))) rows.push(['Track scale', Number(track).toFixed(4)]);
+            if (Number.isFinite(Number(fit.mass_kg))) rows.push(['Mass', `${Number(fit.mass_kg).toFixed(3)} kg`]);
+            if (Number.isFinite(Number(fit.inertia_kg_m2))) rows.push(['Inertia', `${Number(fit.inertia_kg_m2).toFixed(5)} kg*m2`]);
+            if (fit.model_path) rows.push(['Saved fit', fit.model_path]);
+            if (fit.fit_note) rows.push(['Note', fit.fit_note]);
+            rows.forEach(([k, v]) => {
+                const dt = document.createElement('dt');
+                dt.textContent = k;
+                const dd = document.createElement('dd');
+                dd.textContent = String(v);
+                facts.appendChild(dt);
+                facts.appendChild(dd);
+            });
+        }
+    }
+}
+
+async function runCornerBoxTier(tier) {
+    const status = el('cb-status');
+    const robot = robotFields();
+    if (status) status.textContent = `Running Corner-Box Tier ${tier}...`;
+    try {
+        const res = await api('/api/sysid/corner-box', {
+            method: 'POST',
+            body: JSON.stringify({
+                action: 'run_tier',
+                tier,
+                name: calibrationName(),
+                robot_name: calibrationName(),
+                wheel_radius_m: robot.wheel_radius,
+                track_width_m: robot.track_width,
+                gearing: robot.gearing,
+                connection: state.hubConn,
+                hub_name: state.hubName,
+                fit: true,
+            }),
+        });
+        applyCornerBoxResponse(res, tier);
+        renderCornerBoxTrials();
+        if (status) {
+            status.textContent = res.message || res.fit_note
+                || `Tier ${state.cornerBoxTier || tier} ready (${res.ok_count ?? (state.cornerBoxTrials || []).length} trials).`;
+        }
+        if (res.model && typeof useModel === 'function') {
+            useModel(res.model);
+            await loadModels();
+        }
+        toast(`Corner-Box Tier ${state.cornerBoxTier || tier} finished.`);
+    } catch (err) {
+        if (status) status.textContent = err.message;
+        toast(err.message, true);
+    }
+}
+
+async function retryCornerBoxTrial(trialId) {
+    if (!trialId) return;
+    const status = el('cb-status');
+    const robot = robotFields();
+    if (status) status.textContent = `Retrying ${trialId}...`;
+    try {
+        const res = await api('/api/sysid/corner-box', {
+            method: 'POST',
+            body: JSON.stringify({
+                action: 'retry',
+                trial_id: trialId,
+                tier: state.cornerBoxTier || 1,
+                name: calibrationName(),
+                robot_name: calibrationName(),
+                wheel_radius_m: robot.wheel_radius,
+                track_width_m: robot.track_width,
+                gearing: robot.gearing,
+                connection: state.hubConn,
+                hub_name: state.hubName,
+                fit: true,
+            }),
+        });
+        applyCornerBoxResponse(res, state.cornerBoxTier || 1);
+        if (!Array.isArray(res.trials) && !Array.isArray(res.audits) && res.trial) {
+            const idx = (state.cornerBoxTrials || []).findIndex(
+                (t) => (t.trial_id || t.id || t.test) === trialId);
+            if (idx >= 0) state.cornerBoxTrials[idx] = res.trial;
+            else state.cornerBoxTrials.push(res.trial);
+        }
+        renderCornerBoxTrials();
+        if (status) status.textContent = res.message || res.fit_note || `Retried ${trialId}.`;
+        toast(`Retried ${trialId}.`);
+    } catch (err) {
+        if (status) status.textContent = err.message;
+        toast(err.message, true);
+    }
+}
+
+async function applyCornerBoxFit() {
+    const status = el('cb-status');
+    const robot = robotFields();
+    if (status) status.textContent = 'Fitting Corner-Box model...';
+    try {
+        const res = await api('/api/sysid/corner-box', {
+            method: 'POST',
+            body: JSON.stringify({
+                action: 'fit',
+                tier: state.cornerBoxTier || 1,
+                name: calibrationName(),
+                robot_name: calibrationName(),
+                trials: state.cornerBoxTrials || [],
+                wheel_radius_m: robot.wheel_radius,
+                track_width_m: robot.track_width,
+                gearing: robot.gearing,
+                fit: true,
+                require_fit: true,
+            }),
+        });
+        applyCornerBoxResponse(res, state.cornerBoxTier || 1);
+        renderCornerBoxTrials();
+        if (res.model && typeof useModel === 'function') {
+            useModel(res.model);
+            await loadModels();
+        }
+        if (status) status.textContent = res.message || res.fit_note || 'Corner-Box fit applied.';
+        toast('Corner-Box model applied to Solve.');
+    } catch (err) {
+        if (status) status.textContent = err.message;
+        toast(err.message, true);
+    }
+}
+
+/* ------------------------------------------- DOB disturbance observer (2.3) */
+
+function dobInteractionsOf(report) {
+    if (!report) return [];
+    if (Array.isArray(report.interaction_forces)) return report.interaction_forces;
+    if (Array.isArray(report.interactions)) return report.interactions;
+    return [];
+}
+
+function arrayRmsAndPeak(values) {
+    if (!Array.isArray(values) || !values.length) return { rms: null, peak: null };
+    let sq = 0;
+    let peak = 0;
+    let count = 0;
+    values.forEach((raw) => {
+        const val = Math.abs(Number(raw));
+        if (!Number.isFinite(val)) return;
+        sq += val * val;
+        if (val > peak) peak = val;
+        count += 1;
+    });
+    if (!count) return { rms: null, peak: null };
+    return { rms: Math.sqrt(sq / count), peak };
+}
+
+function renderDobBlock() {
+    const box = el('dob-block');
+    const summary = el('dob-summary');
+    const facts = el('dob-facts');
+    if (!box) return;
+    const hasData = Boolean(state.dobReport)
+        || (state.telemetrySamples && state.telemetrySamples.length > 0)
+        || Boolean(state.pushJobId)
+        || (state.measuredPoses && state.measuredPoses.length > 0);
+    box.hidden = !hasData;
+    if (!hasData) return;
+
+    const report = state.dobReport || {};
+    const interactions = dobInteractionsOf(report);
+    const cards = Array.isArray(report.cards) ? report.cards : [];
+    if (summary) {
+        if (cards.length) {
+            summary.textContent = cards.join(' ');
+        } else if (report.summary) {
+            summary.textContent = report.summary;
+        } else if (interactions.length) {
+            summary.textContent = `Detected ${interactions.length} mission load / interaction interval(s).`;
+        } else {
+            summary.textContent = 'Hub run recorded. Analyze telemetry to detect hidden pushing or drag loads.';
+        }
+    }
+    if (facts) {
+        facts.innerHTML = '';
+        const forceStats = arrayRmsAndPeak(report.f_hat_ext_n);
+        const torqueStats = arrayRmsAndPeak(report.tau_hat_ext_nm);
+        const rmsForce = report.rms_force_residual_n ?? forceStats.rms;
+        const peakForce = report.peak_force_residual_n ?? forceStats.peak;
+        const rmsTorque = report.rms_torque_residual_nm ?? torqueStats.rms;
+        const rows = [];
+        if (Number.isFinite(Number(rmsForce))) {
+            rows.push(['RMS load', `${Number(rmsForce).toFixed(2)} N`]);
+        }
+        if (Number.isFinite(Number(peakForce))) {
+            rows.push(['Peak load', `${Number(peakForce).toFixed(2)} N`]);
+        }
+        if (Number.isFinite(Number(rmsTorque))) {
+            rows.push(['RMS torque load', `${Number(rmsTorque).toFixed(3)} N*m`]);
+        }
+        rows.push(['Detected events', String(interactions.length)]);
+        interactions.forEach((ev, i) => {
+            const label = ev.segment_index !== undefined ? `Segment ${ev.segment_index}`
+                : (ev.waypoint !== undefined ? `Near W${ev.waypoint}` : `Event ${i + 1}`);
+            const parts = [];
+            if (Number.isFinite(Number(ev.s_start_m)) && Number.isFinite(Number(ev.s_end_m))) {
+                parts.push(`s=${Number(ev.s_start_m).toFixed(2)}..${Number(ev.s_end_m).toFixed(2)} m`);
+            }
+            if (Number.isFinite(Number(ev.force_n))) {
+                const unc = Number.isFinite(Number(ev.force_uncertainty_n))
+                    ? ` +/- ${Number(ev.force_uncertainty_n).toFixed(2)}` : '';
+                parts.push(`${Number(ev.force_n).toFixed(2)}${unc} N`);
+            }
+            if (Number.isFinite(Number(ev.torque_nm))) {
+                parts.push(`${Number(ev.torque_nm).toFixed(3)} N*m`);
+            }
+            if (Number.isFinite(Number(ev.moment_arm_m)) && Math.abs(Number(ev.moment_arm_m)) > 1e-4) {
+                parts.push(`arm ${Number(ev.moment_arm_m).toFixed(3)} m`);
+            }
+            rows.push([label, parts.join(', ') || 'contact load']);
+        });
+        rows.forEach(([k, v]) => {
+            const dt = document.createElement('dt');
+            dt.textContent = k;
+            const dd = document.createElement('dd');
+            dd.textContent = v;
+            facts.appendChild(dt);
+            facts.appendChild(dd);
+        });
+    }
+    if (el('btn-bake-load')) {
+        el('btn-bake-load').disabled = interactions.length === 0;
+    }
+}
+
+async function analyzeTelemetryDob() {
+    try {
+        const body = {
+            config: state.config,
+            planned_samples: state.trajectory || [],
+            waypoints: state.waypoints.map(waypointToJson),
+            poses: state.measuredPoses || [],
+        };
+        if (Array.isArray(state.telemetrySamples) && state.telemetrySamples.length) {
+            body.telemetry = state.telemetrySamples;
+        }
+        if (state.pushJobId) {
+            body.job_id = state.pushJobId;
+        }
+        const res = await api('/api/telemetry/observe', {
+            method: 'POST',
+            body: JSON.stringify(body),
+        });
+        if (Array.isArray(res.telemetry)) {
+            state.telemetrySamples = res.telemetry;
+        } else if (Array.isArray(res.pose_x_m) && Array.isArray(res.pose_y_m)) {
+            const headings = Array.isArray(res.heading_rad) ? res.heading_rad : [];
+            const times = Array.isArray(res.t_s) ? res.t_s : [];
+            state.telemetrySamples = res.pose_x_m.map((x, idx) => ({
+                x: Number(x),
+                y: Number(res.pose_y_m[idx]),
+                heading: Number(headings[idx]) || 0,
+                t: Number(times[idx]) || 0,
+            }));
+        }
+        state.dobReport = res;
+        renderDobBlock();
+        draw();
+        toast('DOB telemetry analysis updated.');
+    } catch (err) {
+        toast(err.message, true);
+    }
+}
+
+async function bakeMissionLoad() {
+    const report = state.dobReport || {};
+    const interactions = dobInteractionsOf(report);
+    if (!interactions.length) {
+        toast('Run telemetry analysis first to detect a mission load.', true);
+        return;
+    }
+    try {
+        const res = await api('/api/telemetry/bake', {
+            method: 'POST',
+            body: JSON.stringify({
+                mission: missionDocument(),
+                interactions,
+                planned_samples: state.trajectory || [],
+                waypoints: state.waypoints.map(waypointToJson),
+                interaction_forces: state.interactionForces || [],
+            }),
+        });
+        const forces = res.interaction_forces || (res.mission && res.mission.interaction_forces);
+        if (Array.isArray(forces)) {
+            state.interactionForces = forces;
+        } else {
+            state.interactionForces = interactions;
+        }
+        if (res.mission && Array.isArray(res.mission.waypoints)) {
+            setWaypoints(res.mission.waypoints);
+        } else {
+            markMissionChanged();
+            pushHistory();
+            scheduleSessionSave();
+        }
+        toast('Baked measured interaction load into mission. Re-solving...');
+        showPanel('panel-solve');
+        solve();
+    } catch (err) {
+        toast(err.message, true);
+    }
+}
+
+/* ------------------------------------------- Pybricks DriveBase import (2.5) */
+
+function openPybricksModal() {
+    const modal = el('pybricks-modal');
+    if (modal) modal.hidden = false;
+}
+
+function closePybricksModal() {
+    const modal = el('pybricks-modal');
+    if (modal) modal.hidden = true;
+}
+
+function autoFillPybricksAlignment() {
+    const src = (el('pybricks-source') && el('pybricks-source').value) || '';
+    const match = src.match(/^#\s*Alignment:\s*(.+)$/im);
+    const note = el('pybricks-alignment-note');
+    if (!note) return;
+    if (!match) {
+        note.textContent = 'No #Alignment: comment found; using entered start pose.';
+        return;
+    }
+    note.textContent = `Detected #Alignment: ${match[1].trim()}`;
+    const numMatch = match[1].match(/x\s*=\s*([-+]?\d*\.?\d+).*?y\s*=\s*([-+]?\d*\.?\d+).*?(?:theta|heading)\s*=\s*([-+]?\d*\.?\d+)/i);
+    if (numMatch) {
+        if (el('pybricks-x0')) el('pybricks-x0').value = numMatch[1];
+        if (el('pybricks-y0')) el('pybricks-y0').value = numMatch[2];
+        if (el('pybricks-theta0')) el('pybricks-theta0').value = numMatch[3];
+    }
+}
+
+function renderPybricksAuditCard() {
+    const card = el('pybricks-audit-card');
+    const waste = el('pybricks-audit-waste');
+    const facts = el('pybricks-audit-facts');
+    if (!card) return;
+    const data = state.pybricksImport;
+    card.hidden = !data;
+    if (!data) return;
+
+    const wm = data.waste_metrics || data.metrics || {};
+    const totalTime = Number(wm.total_time_s ?? data.duration_s);
+    const wasteTime = Number(wm.stop_and_spin_waste_s ?? wm.waste_s);
+    const score = data.score ?? (data.audit && data.audit.score);
+    if (waste) {
+        if (wm.summary_label && !Number.isFinite(Number(score))) {
+            waste.textContent = wm.summary_label;
+        } else {
+            const pieces = [];
+            if (Number.isFinite(totalTime)) pieces.push(`Total 1D runtime: ${totalTime.toFixed(2)} s`);
+            if (Number.isFinite(wasteTime)) pieces.push(`Stop-and-spin waste: ${wasteTime.toFixed(2)} s`);
+            if (Number.isFinite(Number(score))) pieces.push(`Audit score: ${Number(score).toFixed(1)}/100`);
+            waste.textContent = pieces.join(' - ') || wm.summary_label || 'Pybricks 1D path audited.';
+        }
+    }
+    if (facts) {
+        facts.innerHTML = '';
+        const rows = [];
+        if (Array.isArray(data.commands)) rows.push(['Commands', String(data.commands.length)]);
+        if (Array.isArray(data.samples)) rows.push(['50 Hz samples', String(data.samples.length)]);
+        const turnCount = wm.num_turns ?? wm.turn_count;
+        if (Number.isFinite(Number(turnCount))) rows.push(['In-place turns', String(turnCount)]);
+        const settleTime = wm.settle_time_s ?? wm.settling_pause_s;
+        if (Number.isFinite(Number(settleTime))) {
+            rows.push(['Settling pauses', `${Number(settleTime).toFixed(2)} s`]);
+        }
+        const envCm = data.reachability && (
+            Number.isFinite(Number(data.reachability.max_envelope_cm))
+                ? Number(data.reachability.max_envelope_cm)
+                : (Number.isFinite(Number(data.reachability.max_envelope_m))
+                    ? Number(data.reachability.max_envelope_m) * 100 : null)
+        );
+        if (Number.isFinite(envCm)) {
+            rows.push(['Pybricks 1D envelope', `${envCm.toFixed(2)} cm`]);
+        }
+        rows.forEach(([k, v]) => {
+            const dt = document.createElement('dt');
+            dt.textContent = k;
+            const dd = document.createElement('dd');
+            dd.textContent = v;
+            facts.appendChild(dt);
+            facts.appendChild(dd);
+        });
+    }
+}
+
+async function runPybricksImportAudit() {
+    const source = (el('pybricks-source') && el('pybricks-source').value) || '';
+    if (!source.trim()) {
+        toast('Choose or paste a Pybricks Python script first.', true);
+        return;
+    }
+    const x0 = Number(el('pybricks-x0') && el('pybricks-x0').value) || 0;
+    const y0 = Number(el('pybricks-y0') && el('pybricks-y0').value) || 0;
+    const thetaDeg = Number(el('pybricks-theta0') && el('pybricks-theta0').value) || 0;
+    try {
+        const res = await api('/api/pybricks/import', {
+            method: 'POST',
+            body: JSON.stringify({
+                source,
+                filename: (el('pybricks-file-name') && el('pybricks-file-name').textContent) || 'mission.py',
+                start_pose: [x0, y0, thetaDeg * Math.PI / 180],
+                config: state.config,
+                scoring_profile: el('opt-score-profile').value,
+                propagation: 'pybricks_1d',
+            }),
+        });
+        state.pybricksImport = res;
+        closePybricksModal();
+        renderPybricksAuditCard();
+        showPanel('panel-result');
+        frameAll();
+        draw();
+        toast('Pybricks script imported and audited under pybricks_1d.');
+    } catch (err) {
+        toast(err.message, true);
+    }
+}
+
+function convertPybricksToWaypoints() {
+    const data = state.pybricksImport;
+    if (!data) return;
+    const waypoints = Array.isArray(data.waypoints) ? data.waypoints : [];
+    if (waypoints.length < 2) {
+        toast('No 2D waypoints were produced from the imported script.', true);
+        return;
+    }
+    setWaypoints(waypoints);
+    frameAll();
+    showPanel('panel-solve');
+    toast(`Loaded ${waypoints.length} waypoints from Pybricks path. Press Solve to optimize.`);
+}
+
+function clearPybricksOverlay() {
+    state.pybricksImport = null;
+    renderPybricksAuditCard();
+    draw();
+}
+
+if (el('btn-add-obstacle')) el('btn-add-obstacle').addEventListener('click', addObstacleFromForm);
+if (el('btn-draw-obstacle')) el('btn-draw-obstacle').addEventListener('click', toggleDrawObstacle);
+if (el('btn-clear-obstacles')) el('btn-clear-obstacles').addEventListener('click', clearCustomObstacles);
+if (el('btn-cb-tier1')) el('btn-cb-tier1').addEventListener('click', () => runCornerBoxTier(1));
+if (el('btn-cb-tier2')) el('btn-cb-tier2').addEventListener('click', () => runCornerBoxTier(2));
+if (el('btn-cb-fit')) el('btn-cb-fit').addEventListener('click', applyCornerBoxFit);
+if (el('btn-analyze-telemetry')) el('btn-analyze-telemetry').addEventListener('click', analyzeTelemetryDob);
+if (el('btn-bake-load')) el('btn-bake-load').addEventListener('click', bakeMissionLoad);
+if (el('btn-import-pybricks')) el('btn-import-pybricks').addEventListener('click', openPybricksModal);
+if (el('btn-close-pybricks-modal')) el('btn-close-pybricks-modal').addEventListener('click', closePybricksModal);
+if (el('btn-choose-pybricks-file')) {
+    el('btn-choose-pybricks-file').addEventListener('click', () => el('file-pybricks').click());
+}
+if (el('file-pybricks')) {
+    el('file-pybricks').addEventListener('change', async (e) => {
+        const file = e.target.files[0];
+        if (!file) return;
+        try {
+            const text = await file.text();
+            if (el('pybricks-file-name')) el('pybricks-file-name').textContent = file.name;
+            if (el('pybricks-source')) el('pybricks-source').value = text;
+            autoFillPybricksAlignment();
+        } catch (err) {
+            toast(err.message, true);
+        }
+        e.target.value = '';
+    });
+}
+if (el('pybricks-source')) {
+    el('pybricks-source').addEventListener('input', autoFillPybricksAlignment);
+}
+if (el('btn-run-pybricks-audit')) {
+    el('btn-run-pybricks-audit').addEventListener('click', runPybricksImportAudit);
+}
+if (el('btn-pybricks-to-waypoints')) {
+    el('btn-pybricks-to-waypoints').addEventListener('click', convertPybricksToWaypoints);
+}
+if (el('btn-clear-pybricks')) {
+    el('btn-clear-pybricks').addEventListener('click', clearPybricksOverlay);
+}
 
 /* ------------------------------------------------------------------ loop */
 
@@ -5541,6 +6615,10 @@ async function init() {
                 state.hubName = initial.options.hub_name;
             }
         } else if (restored) {
+            state.missionScoring = session.scoring || {};
+            state.obstacles = Array.isArray(session.obstacles) ? session.obstacles : [];
+            state.interactionForces = Array.isArray(session.interactionForces)
+                ? session.interactionForces : [];
             setWaypoints(session.waypoints);
             el('mission-name').value = session.name || 'mission';
             if (session.config) {
@@ -5573,6 +6651,9 @@ async function init() {
             }
         } else if (initial.waypoints) {
             state.missionScoring = initial.scoring || {};
+            state.obstacles = Array.isArray(initial.obstacles) ? initial.obstacles : [];
+            state.interactionForces = Array.isArray(initial.interaction_forces)
+                ? initial.interaction_forces : [];
             setWaypoints(initial.waypoints);
             el('mission-name').value = state.configName || 'mission';
             if (initial.options && Object.keys(initial.options).length) {
@@ -5604,6 +6685,10 @@ async function init() {
         updatePushButton();
         updateGateFields();
         updateMeshField();
+        renderObstacleList();
+        renderCornerBoxTrials();
+        renderDobBlock();
+        renderPybricksAuditCard();
         el('mat-width').value = String(Math.round(state.mat.widthM * 1000));
         el('mat-height').value = String(Math.round(state.mat.heightM * 1000));
         renderRunHistory();
@@ -5718,6 +6803,7 @@ async function init() {
             setBusy(true);
             el('result-status').textContent = 'Solving...';
             setStatus('Attached to the solve that is already running');
+            startProgressStream(running.id);
             pollJob();
         } else if (initial.auto_solve) {
             // --live: the studio opens on this mission and solves it right away.

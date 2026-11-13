@@ -13,6 +13,7 @@
   <div class="brand">OVERBOARD <span>Studio</span></div>
   <div class="status" id="header-status" role="status" aria-live="polite">Loading...</div>
   <div class="topbar-actions">
+    <button type="button" id="btn-import-pybricks" class="btn">Import Pybricks (.py)</button>
     <a class="btn" href="/sysid" id="link-sysid">SysId</a>
     <a class="btn" href="/help.html" target="_blank" rel="noopener">Help</a>
     <button type="button" id="btn-solve" class="btn primary">Solve</button>
@@ -33,6 +34,8 @@
               aria-controls="panel-mission" aria-selected="true">Mission</button>
       <button type="button" class="tab" role="tab" id="tab-robot"
               aria-controls="panel-robot" aria-selected="false">Robot</button>
+      <button type="button" class="tab" role="tab" id="tab-calibrate"
+              aria-controls="panel-calibrate" aria-selected="false">Calibrate</button>
       <button type="button" class="tab" role="tab" id="tab-field"
               aria-controls="panel-field" aria-selected="false">Field</button>
       <button type="button" class="tab" role="tab" id="tab-solve"
@@ -204,6 +207,26 @@
       </section>
     </section>
 
+    <!-- -------------------------------------------------------- calibrate -->
+    <section class="tabpanel" id="panel-calibrate" role="tabpanel" aria-labelledby="tab-calibrate" hidden>
+      <section class="block">
+        <h2>Zero-Tape Corner-Box Calibration</h2>
+        <p class="hint">Place the robot in the 60 cm &times; 60 cm South-West table corner. Run atomic 5-second micro-trials with zero tape measurements.</p>
+        <div class="tier-banner" id="cb-tier-banner">
+          <span class="badge" id="cb-tier-badge">Tier 0: Uncalibrated</span>
+          <p class="hint" id="cb-tier-summary">Run T1&ndash;T3 for Tier 1 (Instant Quick-Start) or T1&ndash;T5 for Tier 2 (Corner-Box Precision).</p>
+        </div>
+        <div class="row">
+          <button type="button" id="btn-cb-tier1" class="btn small primary">Run Tier 1 (T1-T3)</button>
+          <button type="button" id="btn-cb-tier2" class="btn small">Run Tier 2 (T1-T5)</button>
+          <button type="button" id="btn-cb-fit" class="btn small">Apply Corner-Box Fit</button>
+        </div>
+        <div class="cb-trials" id="cb-trials-list"></div>
+        <dl class="facts" id="cb-fit-facts"></dl>
+        <p class="hint" id="cb-status">Ready for Corner-Box micro-trials.</p>
+      </section>
+    </section>
+
     <!-- ------------------------------------------------------------ field -->
     <section class="tabpanel" id="panel-field" role="tabpanel" aria-labelledby="tab-field" hidden>
       <section class="block">
@@ -234,6 +257,39 @@
         <p class="hint">FIRST's mat artwork is not ours to ship, so the image is
           yours. The mat's south-west corner is the field's (0, 0), and its
           north edge is up the screen.</p>
+        <h3 class="sub">Custom keep-out obstacles</h3>
+        <div class="grid2">
+          <label class="field">
+            <span>Obstacle name</span>
+            <input type="text" id="obs-name" value="obstacle" autocomplete="off">
+          </label>
+          <label class="field">
+            <span>Margin (cm)</span>
+            <input type="number" id="obs-margin" min="0" max="50" step="0.5" value="2">
+          </label>
+          <label class="field">
+            <span>Center X (m)</span>
+            <input type="number" id="obs-x" step="0.01" value="0.85">
+          </label>
+          <label class="field">
+            <span>Center Y (m)</span>
+            <input type="number" id="obs-y" step="0.01" value="0.45">
+          </label>
+          <label class="field">
+            <span>Width (m)</span>
+            <input type="number" id="obs-width" min="0.02" max="2" step="0.01" value="0.20">
+          </label>
+          <label class="field">
+            <span>Length (m)</span>
+            <input type="number" id="obs-length" min="0.02" max="2" step="0.01" value="0.15">
+          </label>
+        </div>
+        <div class="row">
+          <button type="button" id="btn-add-obstacle" class="btn small">Add keep-out box</button>
+          <button type="button" id="btn-draw-obstacle" class="btn small">Draw box on field</button>
+          <button type="button" id="btn-clear-obstacles" class="btn small">Clear obstacles</button>
+        </div>
+        <div id="obstacle-list"></div>
       </section>
     </section>
 
@@ -242,6 +298,18 @@
       <!-- The header line, repeated here: the operator who just filled this
            panel in should not have to leave it to learn how the run went. -->
       <p class="hint" id="solve-status">No solve yet.</p>
+      <div class="progress-card" id="solve-progress" hidden>
+        <div class="progress-head">
+          <span class="badge" id="progress-stage-pill">Seeding</span>
+          <span class="mono" id="progress-candidate">Candidate 1/1</span>
+          <span class="mono" id="progress-eta">ETA --</span>
+        </div>
+        <div class="progress-track" id="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+          <div class="progress-fill" id="progress-fill"></div>
+        </div>
+        <div class="progress-stages" id="progress-stages"></div>
+        <p class="hint" id="progress-detail"></p>
+      </div>
 
       <section class="block">
         <h2>Preset</h2>
@@ -317,12 +385,17 @@
             <input type="checkbox" id="opt-fast-polish">
             <span>Fast polish (fewer IPOPT iterations on big missions)</span>
           </label>
+          <label class="check">
+            <input type="checkbox" id="opt-avoid-obstacles">
+            <span>Avoid obstacles in solver (--avoid-obstacles)</span>
+          </label>
           <h3 class="sub">What the gate checks</h3>
           <label class="field">
             <span>How the drift budget is measured</span>
             <select id="opt-propagation">
               <option value="plant" selected>Open-loop plant (fast)</option>
               <option value="tick">Closed-loop tick map (slower, truer)</option>
+              <option value="pybricks_1d">Pybricks Dual-1D PID (legacy script audit)</option>
             </select>
           </label>
           <label class="field">
@@ -422,6 +495,15 @@
         <dl class="facts" id="result-facts"></dl>
         <p class="hint explainer" id="solve-diff"></p>
         <div id="collisions"></div>
+        <div class="audit-card" id="pybricks-audit-card" hidden>
+          <h3 class="sub">Pybricks Dual-1D Audit Summary</h3>
+          <p class="hint explainer" id="pybricks-audit-waste"></p>
+          <dl class="facts" id="pybricks-audit-facts"></dl>
+          <div class="row">
+            <button type="button" id="btn-pybricks-to-waypoints" class="btn small primary">Convert to 2D Waypoints</button>
+            <button type="button" id="btn-clear-pybricks" class="btn small">Clear Pybricks Overlay</button>
+          </div>
+        </div>
 
         <details id="result-advanced">
           <summary>Advanced - validation detail and solver output</summary>
@@ -495,6 +577,17 @@
               <span>Drift budget here (cm)</span>
               <input type="number" id="wp-threshold" min="0" step="0.1" placeholder="default 2">
             </label>
+            <label class="field">
+              <span>Wall datum contact mode</span>
+              <select id="wp-contact-mode">
+                <option value="none" selected>None (free-space)</option>
+                <option value="wall_align">Wall align (Type A datum reset)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Allow contact obstacles (comma-separated ids)</span>
+              <input type="text" id="wp-allow-contact" placeholder="e.g. table_border_south" autocomplete="off">
+            </label>
           </details>
           <div class="row">
             <button type="button" id="btn-move-up" class="btn small">Move up</button>
@@ -557,6 +650,16 @@
             <table class="report" id="compare-table"></table>
             <p class="hint" id="compare-note"></p>
           </div>
+
+          <div id="dob-block" hidden>
+            <h3 class="sub">In-Situ Disturbance Observer (DOB)</h3>
+            <p class="hint explainer" id="dob-summary"></p>
+            <dl class="facts" id="dob-facts"></dl>
+            <div class="row">
+              <button type="button" id="btn-bake-load" class="btn small primary">Bake Mission Load into Waypoint</button>
+              <button type="button" id="btn-analyze-telemetry" class="btn small">Analyze Telemetry (DOB)</button>
+            </div>
+          </div>
         </details>
       </section>
     </section>
@@ -564,6 +667,43 @@
   </aside>
 
 </main>
+
+<div class="modal-backdrop" id="pybricks-modal" role="dialog" aria-modal="true" aria-labelledby="pybricks-modal-title" hidden>
+  <div class="modal-card">
+    <div class="modal-header">
+      <h2 id="pybricks-modal-title">Import Pybricks DriveBase Script (.py)</h2>
+      <button type="button" id="btn-close-pybricks-modal" class="btn small">Close</button>
+    </div>
+    <p class="hint">Upload or paste a Pybricks MicroPython <span class="mono">DriveBase</span> script. OVERBOARD synthesizes its 50 Hz 1D trapezoidal profile and audits its decoupled PID reachability tube (<span class="mono">--propagation pybricks_1d</span>).</p>
+    <div class="row">
+      <button type="button" id="btn-choose-pybricks-file" class="btn small">Choose .py file...</button>
+      <input type="file" id="file-pybricks" accept=".py,text/x-python,text/plain" hidden>
+      <span class="hint" id="pybricks-file-name">No file selected.</span>
+    </div>
+    <label class="field">
+      <span>Pybricks script source</span>
+      <textarea id="pybricks-source" rows="7" placeholder="#Alignment: South-Wall + 14cm West, facing North&#10;drivebase.settings(straight_speed=300, straight_acceleration=400)&#10;drivebase.straight(450)&#10;drivebase.turn(90)&#10;drivebase.straight(300)"></textarea>
+    </label>
+    <p class="hint" id="pybricks-alignment-note">Start pose auto-fills from #Alignment: comments when present.</p>
+    <div class="grid3">
+      <label class="field">
+        <span>Start X0 (m)</span>
+        <input type="number" id="pybricks-x0" step="0.01" value="0.20">
+      </label>
+      <label class="field">
+        <span>Start Y0 (m)</span>
+        <input type="number" id="pybricks-y0" step="0.01" value="0.12">
+      </label>
+      <label class="field">
+        <span>Heading &theta;0 (deg)</span>
+        <input type="number" id="pybricks-theta0" step="5" value="90">
+      </label>
+    </div>
+    <div class="row">
+      <button type="button" id="btn-run-pybricks-audit" class="btn primary">Import &amp; Run Dual-1D Audit</button>
+    </div>
+  </div>
+</div>
 
 <div class="toast" id="toast" role="alert" hidden></div>
 

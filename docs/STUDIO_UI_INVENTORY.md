@@ -24,7 +24,7 @@ removed).
 
 **Three columns, two of them tabbed.** The left column is what you set, the canvas is the work, the right column is what you read. Each side column is a strip of tabs over one panel, so a column holds one topic at a time.
 
-The page carries **183 element ids**: **86 controls with an id** (39 buttons, 39 inputs, 8 selects), of which 8 are the tab buttons themselves. Sixteen regions are filled in at run time:
+The page carries **238 element ids**: **114 controls with an id** (54 buttons, 51 inputs, 9 selects), of which 9 are the tab buttons themselves. Twenty-two regions are filled in at run time:
 
 | Generated region | Element id | Where |
 |---|---|---|
@@ -44,6 +44,12 @@ The page carries **183 element ids**: **86 controls with an id** (39 buttons, 39
 | The history rows | `history-list` | Mission tab, the History list |
 | The waypoint list | `wp-list` | Waypoint tab |
 | The field limit note | `field-limit-note` | Solve tab, next to the accuracy limit |
+| The multi-stage progress segments | `progress-stages` | Solve tab, live solve progress bar |
+| The Corner-Box trial cards | `cb-trials-list` | Calibrate tab, Corner-Box micro-trials |
+| The Corner-Box fit facts | `cb-fit-facts` | Calibrate tab, applied Corner-Box fit |
+| The custom keep-out obstacle list | `obstacle-list` | Field tab, custom keep-out boxes |
+| The Pybricks audit facts | `pybricks-audit-facts` | Result tab, Pybricks 1D comparison card |
+| The DOB telemetry interaction facts | `dob-facts` | Run tab, Advanced, DOB observation block |
 
 ---
 
@@ -98,12 +104,13 @@ Accepted is never called passed: an accepted plan is **"accepted despite a known
 |---|---|---|---|
 | Left | Mission | `panel-mission` | The mission, its actions and its history. |
 | Left | Robot | `panel-robot` | The config, the measured model, the calibration and the editor. |
-| Left | Field | `panel-field` | The season, the mat and what the field draws. |
-| Left | Solve | `panel-solve` | The preset and the solve options. |
-| Right | Result | `panel-result` | The status, the numbers, the validation and the downloads. |
-| Right | Waypoint | `panel-waypoint` | The selected waypoint's fields and the waypoint list. |
+| Left | Calibrate | `panel-calibrate` | Zero-tape Corner-Box micro-trials (Tier 1 / Tier 2) and fitted parameters. |
+| Left | Field | `panel-field` | The season, the mat, custom keep-out obstacles and what the field draws. |
+| Left | Solve | `panel-solve` | The preset, live multi-stage progress bar and the solve options. |
+| Right | Result | `panel-result` | The status, the numbers, Pybricks 1D audit card, the validation and the downloads. |
+| Right | Waypoint | `panel-waypoint` | The selected waypoint's fields, wall-align contact mode and the waypoint list. |
 | Right | Plots | `panel-plots` | The plot tabs, the canvas and the note. |
-| Right | Run | `panel-run` | The hub, the push and the comparison. |
+| Right | Run | `panel-run` | The hub, the push, DOB telemetry analysis and the comparison. |
 
 ---
 
@@ -112,6 +119,7 @@ Accepted is never called passed: an accepted plan is **"accepted despite a known
 | Control | What it does | Availability |
 |---|---|---|
 | **status line** | The state, and after a solve the result: `3.70 s \| 1.23 m - validated`, or `Failed`. | Always |
+| **Import Pybricks (.py)** (`btn-import-pybricks`) | Opens the Pybricks DriveBase script importer modal (`pybricks-modal`) to choose/paste a `.py` mission, confirm `#Alignment:` start pose, and run `Audit Pybricks 1D Path` (`btn-run-pybricks-audit`, `btn-choose-pybricks-file`, `btn-close-pybricks-modal`). | Always |
 | **Solve** | Runs the command line with the current options. | Always; disabled while a job runs |
 | **Cancel** | Stops the running solve, push or collect. | Only while a job runs |
 | **SysId** (`link-sysid`) | Opens the guided SysId page (`/sysid`); the SysId page links back here. | Always |
@@ -187,6 +195,19 @@ Plain: the config, and what the robot is in the words a first-timer thinks in - 
 | *uncertainty ranges* (generated) | The six ranges the validator plans for. |
 | **Download config** | Saves the robot config. |
 
+### Calibrate tab
+
+Zero-tape Corner-Box micro-trials (`T1`-`T5`) calibrated inside a 300x300 mm mat corner without a tape measure (`tab-calibrate`, `panel-calibrate`).
+
+| Control | What it does |
+|---|---|
+| *tier banner* (`cb-tier-banner`, `cb-tier-badge`, `cb-tier-summary`) | Shows active Corner-Box tier (`Not calibrated`, `Tier 1`, `Tier 2`) and trial status summary. |
+| **Run Tier 1 (T1-T3)** (`btn-cb-tier1`) | Runs the fast 3-trial Corner-Box suite (~45 s) via `/api/sysid/corner-box`. |
+| **Run Tier 2 (T1-T5)** (`btn-cb-tier2`) | Runs the extended 5-trial Corner-Box suite (~90 s) for mass/inertia refinement. |
+| **Apply Corner-Box Fit** (`btn-cb-fit`) | Fits and activates the Corner-Box robot model for Solve validation. |
+| *trial cards* (`cb-trials-list`) | Per-trial anomaly status (`OK`, `BUMP DETECTED`, `EARLY STALL`, `OUTLIER`) with a per-card `Retry Trial` button. |
+| *fit facts* (`cb-fit-facts`) | Readout of fitted motor gain, wheel/track scales, mass and inertia. |
+
 ### Field tab
 
 | Control | What it does |
@@ -196,12 +217,13 @@ Plain: the config, and what the robot is in the words a first-timer thinks in - 
 | **Download the mat** | Composes the mat picture from FIRST's own field guide, fetched from the URL the field file records and kept in `mats/` (untracked; the artwork is not ours to ship). It also runs by itself on load and on a season change, so a fresh studio opens on the field: the server answers from `mats/` after the first time, and a failure is still said out loud in a toast. |
 | **Width** / **Height** (mm) | The mat's size, so the picture and the footprints share one frame. |
 | *mat name* / *credit* / *run history* | Readouts. |
+| **Custom keep-out obstacles** (`obs-name`, `obs-margin`, `obs-x`, `obs-y`, `obs-width`, `obs-length`, `btn-add-obstacle`, `btn-draw-obstacle`, `btn-clear-obstacles`, `obstacle-list`) | Add or drag-draw rectangular field keep-out zones on the canvas with per-obstacle margins; **Add keep-out box**, **Draw box on field**, and **Clear obstacles** manage `mission.obstacles`. |
 
 The overlays on the canvas - mat, earlier runs, actuator saturation, late-apex cues, envelope, path, placement band - are switched from the **legend**, not from here: the key is where the operator looks to see what is drawn.
 
 ### Solve tab
 
-Plain first: the **preset**, then the gate and what it scores (validate, scoring profile, target and maximum run time), then **Written** (the export). The solver knobs and the gate's internals - the groups the old "Solved" and "Checked" blocks held - are one **Advanced** reveal (`solve-advanced`), because they are the numbers an expert tunes and a first-timer should never need. The line at the top of the tab repeats the header's status - "Solving...", the elapsed time and candidate of a running job, the finished run's duration and envelope, or the failure - so the panel the operator just filled in is never silent about how the run it started went.
+Plain first: the **preset**, the live **multi-stage progress** bar (`solve-progress`, driven by `/api/jobs/<id>/progress` SSE stream and showing Seeding / Solve / Audit / Reach / Score stages, candidate counter, and ETA), then the gate and what it scores (validate, scoring profile, target and maximum run time), then **Written** (the export). The solver knobs and the gate's internals - the groups the old "Solved" and "Checked" blocks held - are one **Advanced** reveal (`solve-advanced`), because they are the numbers an expert tunes and a first-timer should never need. The line at the top of the tab repeats the header's status - "Solving...", the elapsed time and candidate of a running job, the finished run's duration and envelope, or the failure - so the panel the operator just filled in is never silent about how the run it started went.
 
 **Preset**
 
@@ -236,12 +258,13 @@ What the solver is given:
 | **Smoothness weight** | The smoothness weight (`--accuracy-weight`). |
 | **Soft force weight** | A weight above zero prices wheel-force utilisation (`--force-weight`); zero is the default and sends nothing. |
 | **Fast polish** | The budgeted solve. |
+| **Avoid obstacles during solve** (`opt-avoid-obstacles`) | Enforces obstacle clearance directly in the IPOPT solve (`--avoid-obstacles`). |
 
 What the gate checks. Every field below is the gate's: the server passes none of them without `--validate`, so all of them are disabled while it is off, and each says in its tooltip what it does when it is on.
 
 | Control | What it does |
 |---|---|
-| **How the drift budget is measured** | The model the envelope gate uses (`--propagation`): the open-loop **plant** (fast) or the closed-loop **tick** map (with the robot's own corrections - slower, and closer to the truth). |
+| **How the drift budget is measured** | The model the envelope gate uses (`--propagation`): the open-loop **plant** (fast), the closed-loop **tick** map (with the robot's own corrections - slower, and closer to the truth), or **pybricks_1d** (Pybricks 1D decoupled PID with zero cross-track feedback). |
 | **Candidates (1-3)** | How many of the planner's three frontier candidates are solved (sprint, sweeper, exploratory); clamped to 1-3 by the server. The number is kept while the gate is off, so turning validation back on keeps the count. |
 | **Drift budget (cm)** | How far the robot may stray from the planned path at any sample (`--envelope-limit`, default 2 cm, 0.1-5 cm) - the envelope, in plain words. A waypoint's own budget still wins. The limit is absolute, so a long path can fail for being long (KI-054); the next field is how to price that distance. A run with `--field-clearance` replaces this with the field's per-sample clearance (clamped 0.5-5 cm) and adds a physical clearance gate, and the note beside the field (`field-limit-note`) shows that limit with its ~100 mm placement uncertainty; the clearance util / penetration appear under the Physical score category. |
 | **Extra drift budget per metre (cm/m)** | How much further the robot may stray for every metre travelled, on top of the drift budget (`--envelope-limit-per-metre`, default 0, 0-5 cm/m). Zero keeps the gate absolute; a slope stops a long mission failing for being long. A waypoint's own budget still wins. |
@@ -272,12 +295,13 @@ The score comes first and explains itself: the number, the profile, the standing
 | *status* | "Validated - the trajectory passed the validator" / "Not validated - this trajectory has not been checked against your robot" / "Failed validation - the best path is shown for inspection ... it is not approved for the hub" (a best-effort export) / the failure. |
 | **Check it, then solve again** | The lever the status names: turns validation on, brings the Solve tab forward and solves again. Shown only after a solve that was not validated. |
 | *score* | The decision score headline (0-100) with the active profile and the standing caption "decision units, not a probability of hardware success". The four categories - Physical, Accuracy, Motion Quality, Duration - each get their score and one plain sentence with the measured numbers (drift vs. the drift budget, wheel force vs. the force and slip limits, jerk vs. its target, run time vs. the target time). |
+| *Pybricks 1D Audit* (`pybricks-audit-card`, hidden until imported) | Summarises an imported Pybricks DriveBase script under `pybricks_1d` (stop-and-spin waste, 50 Hz sample count, envelope, score) with **Convert to 2D Waypoints** (`btn-pybricks-to-waypoints`) and **Clear Pybricks Overlay** (`btn-clear-pybricks`). |
 | *what to do next* | The verdict in plain words ("accepted despite a known problem", never "passed"), and one next step that reuses the levers the numbers point at. Lever results shown here are measured deltas from finished runs - never predicted numbers. |
 | *facts* | Duration, path, peak wheel speed, samples, max envelope, solve (wall), the time against the top-speed ideal, the field. |
 | *solve diff* | "vs. the previous solve: 0.27 s slower, the path 48 mm longer." |
 | *collisions* | Where the plan met a mission model. |
 | **Advanced - validation detail and solver output** (details, `result-advanced`) | Everything below, behind one reveal: the validation detail, the tried levers, the mission report and the solver log. |
-| **Validation detail** (`validation-report`) | The explainer, the candidate chips, the pick button, the per-segment table, the note, and the **Try** buttons. A chip names its seed by its physical role - Sprint, Sweeper, Exploratory - and a rescue seed is a dashed amber chip (🛟 Rescue). Every solved candidate's path is on the field (`--candidates-out`), the clicked chip's path drawn stronger, so the comparison is visible and not only tabulated. A path appears the moment its solve finishes, before its check and before the rescue round, so a validated run is not a blank field for its minutes; the chips and the table arrive with the report, when the run ends. The pick button (`Solve again and export: ...`) appears when the clicked candidate passed but is not the exported one: it re-solves with that candidate pinned (`--pick-candidate`), and the CLI refuses it if it no longer passes. The table carries, per segment, the envelope, the limit, the drift, and the three discretization mechanisms in mm (sagitta, heading mismatch, 20 ms hold lag). The **Try** buttons are the levers the numbers point at: the closed-loop tick map for an envelope failure, the gradient polish for a tracking error just over the gate, a soft force weight of 0.005 for a force or slip failure, and a weight of 0.001 for a rough profile. Each pulls its lever and solves again. |
+| **Validation detail** (`validation-report`) | The explainer, the candidate chips, the pick button, the per-segment table, the note, and the **Try** buttons. A chip names its seed by its physical role - Sprint, Sweeper, Exploratory - and a rescue seed is a dashed amber chip (🛟 Rescue). Every solved candidate's path is on the field (`--candidates-out`), the clicked chip's path drawn stronger, so the comparison is visible and not only tabulated. A path appears the moment its solve finishes, before its check and before the rescue round, so a validated run is not a blank field for its minutes; the chips and the table arrive with the report, when the run ends. The pick button (`Solve again and export: ...`) appears when the clicked candidate passed but is not the exported one: it re-solves with that candidate pinned (`--pick-candidate`), and the CLI refuses it if it no longer passes. The table carries, per segment, the envelope, the limit, the drift, and the three discretization mechanisms in mm (sagitta, heading mismatch, 20 ms hold lag). The **Try** buttons are the levers the numbers point at: the closed-loop tick map for an envelope failure, a soft force weight of 0.005 for a force or slip failure, and a weight of 0.001 for a rough profile. Each pulls its lever and solves again. |
 | *tried levers* (`lever-history`) | The measured score delta, duration delta and measured points/second of the levers tried this mission session, ranked by measured improvement. No predicted estimates. |
 | **Mission report** | Writes the one-page report next to the trajectory and opens it: the mission, the robot and the result on one printable page. |
 | **Solver log** (details, `log-details`) | The command line's output. |
@@ -294,10 +318,12 @@ Plain: where the waypoint is and whether the robot stops there - x, y, heading, 
 | **X** / **Y** (m) | The position. |
 | **Heading** (deg) + **Heading free** | The heading, or unconstrained. |
 | **Stop here** (check) | The robot rests here. |
-| **Advanced - precision and events** (details, `wp-advanced`) | The three below. |
+| **Advanced - precision and events** (details, `wp-advanced`) | The five below. |
 | **Event name** (text) | The event the robot fires here - what the robot does at this waypoint. |
 | **Precision** (check) | A 0.5 cm drift budget at this waypoint. |
 | **Drift budget here** (cm) | A custom drift budget (error threshold) at this waypoint. |
+| **Wall datum contact mode** (`wp-contact-mode`) | Select `Normal` (`none`) or `Wall square-up / reset` (`wall_align`) to declare Type A zero-velocity wall contact that collapses uncertainty along the wall normal. |
+| **Allow contact obstacles** (`wp-allow-contact`) | Comma-separated obstacle IDs permitted for intentional mission contact at this waypoint. |
 | **Move up** / **Move down** / **Delete** | The order and the removal. |
 | *waypoint list* | The ordered waypoints, each clickable, tagged with its stop and event. |
 
@@ -320,9 +346,10 @@ The journey ends here: the readiness checklist and the files, then the hub push 
 | **Scan for hubs** | Scans Bluetooth the way the IDE's device picker does - every visible device is asked whether it speaks the Pybricks protocol, which takes about a minute - and fills the Hub name field. A single hub is filled in and said out loud; several are offered as choices; none gets the guidance for a hub that is off or held by Pybricks Code. Refused while a job runs, because a push holds the hub's connection. |
 | **Push to hub** | Pushes the approved trajectory and runs it. Enabled only after a solve that **passed the validator**: a trajectory that was never checked is not an approved one, and the status says so. |
 | *status* | "Pushing. The robot is driving." / "This trajectory has not been validated against your robot. Turn validation on in the Solve tab and solve again before pushing it." / the hub's error. |
-| **Advanced - what came back from the robot** (details, `run-advanced`) | The two below. |
+| **Advanced - what came back from the robot** (details, `run-advanced`) | The three below. |
 | *facts* (`push-result`) | Where the robot ended, the error, the heading error, inside the envelope, the events, the session - the raw push facts. |
 | **Plan against the robot** (details-block, `compare-block`) | The comparison table: the measured and planned pose per stop, the error, the heading error, inside the envelope. |
+| **Hidden Mission Load (DOB)** (`dob-block`, hidden until telemetry arrives) | Displays residual force/torque interaction intervals observed by the Disturbance Observer (`dob-summary`, `dob-facts`) with **Analyze Telemetry (DOB)** (`btn-analyze-telemetry`) and **Bake Mission Load into Waypoint** (`btn-bake-load`). |
 
 ---
 

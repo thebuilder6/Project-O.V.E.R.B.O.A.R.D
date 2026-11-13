@@ -42,6 +42,7 @@ from overboard.paths import (
     COLLECTOR_SCRIPT,
     PYBRICKS_DIR,
 )
+from overboard.core.progress import PROGRESS_MARKER, parse_progress_line
 
 MAX_BODY_BYTES = 2_000_000
 # The field guide is under a megabyte; anything larger is not it.
@@ -221,6 +222,7 @@ def _is_robot_config(data):
 # timing metadata the score is built against. The CLI accepts both; the
 # studio must round-trip the object without dropping the scoring block.
 _SCORING_KEYS = ("target_time_s", "max_time_s", "jerk_target_m_s3", "jerk_max_m_s3")
+_MISSION_EXTRA_KEYS = ("obstacles", "allow_contact_obstacles", "interaction_forces")
 
 
 def mission_parts(document):
@@ -233,12 +235,32 @@ def mission_parts(document):
     return None, {}
 
 
-def mission_document(waypoints, scoring):
-    """Write a legacy list unless scoring metadata makes the object form right."""
+def mission_extras(document):
+    """Return extra Wave 2 mission metadata (obstacles, waivers, interaction_forces)."""
+    if not isinstance(document, dict):
+        return {}
+    return {
+        key: document[key]
+        for key in _MISSION_EXTRA_KEYS
+        if key in document and document[key] is not None
+    }
+
+
+def mission_document(waypoints, scoring, extras=None):
+    """Write a legacy list unless scoring or Wave 2 metadata makes the object form right."""
     clean = {key: scoring[key] for key in _SCORING_KEYS if key in scoring}
-    if not clean:
+    extra_clean = {
+        key: extras[key]
+        for key in _MISSION_EXTRA_KEYS
+        if isinstance(extras, dict) and key in extras and extras[key] is not None
+    }
+    if not clean and not extra_clean:
         return list(waypoints)
-    return {"waypoints": list(waypoints), "scoring": clean}
+    doc = {"waypoints": list(waypoints)}
+    if clean:
+        doc["scoring"] = clean
+    doc.update(extra_clean)
+    return doc
 
 
 def _finite_number(value, label):
@@ -391,9 +413,24 @@ class Job:
         self.result = {}
         self.candidates_mtime = None
         self.cancel_requested = False
+        self.condition = threading.Condition()
+        self.progress = None
+        self.progress_history = []
 
     def log(self, text):
+        parsed = parse_progress_line(text)
+        if parsed is not None:
+            parsed["job_id"] = self.id
+            with self.condition:
+                self.progress = parsed
+                self.progress_history.append(parsed)
+                self.condition.notify_all()
+            return
         self.lines.append(text)
+
+    def notify_done(self):
+        with self.condition:
+            self.condition.notify_all()
 
     def _refresh_candidates(self):
         """Show the compared paths while the run is still going.
@@ -423,6 +460,8 @@ class Job:
 
     def snapshot(self):
         self._refresh_candidates()
+        with self.condition:
+            progress = dict(self.progress) if isinstance(self.progress, dict) else self.progress
         return {
             "id": self.id,
             "name": self.name,
@@ -435,6 +474,7 @@ class Job:
             "error": self.error,
             "log": list(self.lines),
             "result": self.result,
+            "progress": progress,
         }
 
 
@@ -548,12 +588,8 @@ def build_command(job_dir, config_path, waypoints_path, output_path, options):
     # the studio chose one: the command line's default is the plant, and a
     # run that says nothing about it must stay the run it was before.
     propagation = str(options.get("propagation") or "").lower()
-    if propagation in ("plant", "tick"):
+    if propagation in ("plant", "tick", "pybricks_1d"):
         command += ["--propagation", propagation]
-
-    # The optional post-solve gradient polish (needs JAX).
-    if options.get("polish"):
-        command.append("--polish")
 
     # The operator's pick from a comparison, exported instead of the fastest
     # passing candidate. The CLI refuses it when that candidate failed.
@@ -563,6 +599,9 @@ def build_command(job_dir, config_path, waypoints_path, output_path, options):
 
     if options.get("fast_polish"):
         command.append("--fast-polish")
+
+    if options.get("avoid_obstacles"):
+        command.append("--avoid-obstacles")
 
     # The iteration history is always requested: the studio's convergence
     # plot and its candidate explainer both read it, and without it the
@@ -628,6 +667,7 @@ def start_job(server, payload):
     config = payload.get("config")
     mission = payload.get("mission")
     waypoints, mission_scoring = mission_parts(mission) if mission is not None else (payload.get("waypoints"), payload.get("scoring") or {})
+    mission_extra = mission_extras(mission) if mission is not None else mission_extras(payload)
     options = dict(payload.get("options") or {})
     # A fitted plant is only used by the validator, so it forces validation on -
     # before the scoring resolves, so a forced run needs the timing budget too.
@@ -678,8 +718,8 @@ def start_job(server, payload):
         if not 0.0 <= per_metre <= 0.05:
             raise ValueError("The allowance per metre must be between 0 and 5 cm/m.")
         options["envelope_limit_per_metre"] = per_metre
-    if str(options.get("propagation") or "plant").lower() not in ("plant", "tick"):
-        raise ValueError("The propagation must be plant or tick.")
+    if str(options.get("propagation") or "plant").lower() not in ("plant", "tick", "pybricks_1d"):
+        raise ValueError("The propagation must be plant, tick, or pybricks_1d.")
     if options.get("pick_candidate") not in (None, ""):
         try:
             pick = int(options["pick_candidate"])
@@ -698,7 +738,8 @@ def start_job(server, payload):
     with open(config_path, "w", encoding="utf-8") as handle:
         json.dump(config, handle, indent=1)
     with open(waypoints_path, "w", encoding="utf-8") as handle:
-        json.dump(mission_document(waypoints, mission_scoring), handle, indent=1)
+        json.dump(mission_document(waypoints, mission_scoring, extras=mission_extra),
+                  handle, indent=1)
 
     command = build_command(job_dir, config_path, waypoints_path, output_path, options)
     job = Job(server.next_job_id(), name, job_dir)
@@ -708,10 +749,13 @@ def start_job(server, payload):
 
     def run():
         try:
+            child_env = dict(os.environ)
+            child_env["OVERBOARD_JOB_ID"] = job.id
             proc = subprocess.Popen(
                 command, cwd=str(STATE_ROOT), stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                 text=True, encoding="utf-8", errors="replace",
+                env=child_env,
                 **_process_group_kwargs())
             job.proc = proc
             if job.cancel_requested:
@@ -775,6 +819,7 @@ def start_job(server, payload):
                         job.status = "ok" if job.exit_code == 0 else "failed"
                 if job.status == "failed" and not job.error:
                     job.error = job.lines[-1] if job.lines else "The solve failed."
+                job.notify_done()
 
     thread = threading.Thread(target=run, daemon=True, name=f"Solve{job.id}")
     thread.start()
@@ -1799,10 +1844,13 @@ def start_collect(server, payload):
 
     def run():
         try:
+            child_env = dict(os.environ)
+            child_env["OVERBOARD_JOB_ID"] = job.id
             proc = subprocess.Popen(
                 command, cwd=str(STATE_ROOT), stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                 text=True, encoding="utf-8", errors="replace",
+                env=child_env,
                 **_process_group_kwargs())
             job.proc = proc
             if job.cancel_requested:
@@ -1847,6 +1895,7 @@ def start_collect(server, payload):
                         job.status = "ok" if job.exit_code == 0 else "failed"
                 if job.status == "failed" and not job.error:
                     job.error = job.lines[-1] if job.lines else "The collection failed."
+                job.notify_done()
 
     thread = threading.Thread(target=run, daemon=True, name=f"Collect{job.id}")
     thread.start()
@@ -2194,10 +2243,13 @@ def start_push(server, payload):
 
     def run():
         try:
+            child_env = dict(os.environ)
+            child_env["OVERBOARD_JOB_ID"] = job.id
             proc = subprocess.Popen(
                 command, cwd=str(STATE_ROOT), stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                 text=True, encoding="utf-8", errors="replace",
+                env=child_env,
                 **_process_group_kwargs())
             job.proc = proc
             if job.cancel_requested:
@@ -2225,6 +2277,15 @@ def start_push(server, payload):
                         job.result["report"] = compare_with_plan(traj, session_path)
                     except Exception as exc:  # noqa: BLE001 - a comparison is not worth a failure
                         job.log(f"Could not compare the run with the plan: {exc}")
+                    try:
+                        from overboard.sysid.disturbance_observer import ingest_telemetry
+                        raw_telem = ingest_telemetry(session_path)
+                        job.result["telemetry"] = {
+                            k: (v.tolist() if hasattr(v, "tolist") else v)
+                            for k, v in raw_telem.items()
+                        }
+                    except Exception as exc:  # noqa: BLE001 - telemetry is best-effort diagnostics
+                        job.log(f"Could not read telemetry: {exc}")
                     # The session belongs next to the mission it came from.
                     try:
                         MISSIONS_DIR.mkdir(exist_ok=True)
@@ -2257,6 +2318,7 @@ def start_push(server, payload):
                         job.status = "ok" if job.exit_code == 0 else "failed"
                 if job.status == "failed" and not job.error:
                     job.error = _error_headline(job.lines)
+                job.notify_done()
 
     thread = threading.Thread(target=run, daemon=True, name=f"Push{job.id}")
     thread.start()
@@ -2318,8 +2380,24 @@ class StudioHandler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(body)
 
+    def _json_safe(self, value):
+        """Convert NumPy/array scalars and non-finite floats into strict JSON."""
+        if value is None or isinstance(value, (bool, str, int)):
+            return value
+        if isinstance(value, float):
+            return value if math.isfinite(value) else None
+        if hasattr(value, "tolist") and not isinstance(value, (bytes, bytearray)):
+            return self._json_safe(value.tolist())
+        if hasattr(value, "item") and not isinstance(value, (dict, list, tuple)):
+            return self._json_safe(value.item())
+        if isinstance(value, dict):
+            return {str(k): self._json_safe(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [self._json_safe(item) for item in value]
+        return value
+
     def _json(self, code, payload):
-        self._send(code, json.dumps(payload))
+        self._send(code, json.dumps(self._json_safe(payload), allow_nan=False))
 
     def _error(self, code, message):
         self._json(code, {"error": message})
@@ -2399,6 +2477,14 @@ class StudioHandler(BaseHTTPRequestHandler):
                 return self._save_sheet()
             if path == "/api/calibration/fit":
                 return self._fit()
+            if path == "/api/sysid/corner-box":
+                return self._corner_box()
+            if path == "/api/telemetry/observe":
+                return self._telemetry_observe()
+            if path == "/api/telemetry/bake":
+                return self._telemetry_bake()
+            if path == "/api/pybricks/import":
+                return self._pybricks_import()
             if path == "/api/field/mat":
                 return self._field_mat()
             if path == "/api/missions":
@@ -2484,6 +2570,8 @@ class StudioHandler(BaseHTTPRequestHandler):
             payload["summary"] = summary
             payload["artifacts"] = self._artifacts(job)
             return self._json(200, payload)
+        if len(parts) == 4 and parts[3] == "progress":
+            return self._job_progress(job)
         if len(parts) == 4 and parts[3] == "trajectory":
             path_to_traj = artifact_path(job, "traj")
             if not path_to_traj or not path_to_traj.is_file():
@@ -2496,6 +2584,74 @@ class StudioHandler(BaseHTTPRequestHandler):
         if len(parts) == 5 and parts[3] == "artifact":
             return self._download(job, parts[4])
         return self._error(404, "Not found.")
+
+    def _job_progress(self, job):
+        """Return or stream structured 5-stage progress for a job (KI-060).
+
+        When the caller sends ``Accept: text/event-stream`` (or ``?stream=1``),
+        streams Server-Sent Events (``data: {...}\\n\\n``) as ``##OVERBOARD-PROGRESS##``
+        lines arrive from the subprocess, closing with ``event: done`` when the
+        job leaves ``running``. Otherwise returns the latest progress and history
+        as a JSON snapshot.
+        """
+        accept = (self.headers.get("Accept") or "").lower()
+        query = parse_qs(urlparse(self.path).query)
+        want_sse = (
+            "text/event-stream" in accept
+            or query.get("stream", ["0"])[0] in ("1", "true", "yes")
+        )
+        if not want_sse:
+            with job.condition:
+                progress = dict(job.progress) if isinstance(job.progress, dict) else None
+                history = [dict(item) for item in job.progress_history]
+            return self._json(200, {
+                "job_id": job.id,
+                "status": job.status,
+                "progress": progress,
+                "history": history,
+            })
+
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache, no-store")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+        if self.command == "HEAD":
+            return
+
+        sent_index = 0
+        try:
+            while True:
+                with job.condition:
+                    batch = [dict(item) for item in job.progress_history[sent_index:]]
+                    sent_index += len(batch)
+                    status = job.status
+                    if not batch and status == "running":
+                        job.condition.wait(timeout=0.5)
+                        batch = [dict(item) for item in job.progress_history[sent_index:]]
+                        sent_index += len(batch)
+                        status = job.status
+                    latest = dict(job.progress) if isinstance(job.progress, dict) else None
+                for event in batch:
+                    chunk = f"data: {json.dumps(event)}\n\n"
+                    self.wfile.write(chunk.encode("utf-8"))
+                if batch:
+                    self.wfile.flush()
+                if status != "running":
+                    done_payload = {
+                        "job_id": job.id,
+                        "status": status,
+                        "done": True,
+                        "progress": latest,
+                    }
+                    self.wfile.write(
+                        f"event: done\ndata: {json.dumps(done_payload)}\n\n".encode("utf-8")
+                    )
+                    self.wfile.flush()
+                    break
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
 
     def _artifacts(self, job):
         kinds = ("session",) if job.kind == "push" else (
@@ -2744,6 +2900,425 @@ class StudioHandler(BaseHTTPRequestHandler):
             return self._error(400, str(exc))
         return self._json(200, summary)
 
+    def _corner_box(self):
+        """Audit and optionally fit Corner-Box T1-T5 SysId micro-trials."""
+        import numpy as np
+        from overboard.sysid.corner_box import (
+            CornerBoxSession,
+            TRIAL_SPECS,
+            audit_corner_box_session,
+            fit_corner_box,
+            normalize_trial_id,
+        )
+
+        payload = self._read_body()
+        raw_name = payload.get("name") or payload.get("robot_name")
+        action = str(payload.get("action") or "").strip().lower()
+        name = slugify(raw_name or "robot", "robot")
+        raw_runs = payload.get("runs")
+        if raw_runs is None and raw_name:
+            paths = calibration_paths(name)
+            if paths["session"].is_file():
+                raw_runs = _session_runs(paths["session"])
+        if raw_runs is None and action in ("run_tier", "retry", "fit"):
+            paths = calibration_paths(name)
+            raw_runs = _session_runs(paths["session"]) if paths["session"].is_file() else []
+        if raw_runs is None:
+            raise ValueError("Corner-Box runs are required.")
+        if not isinstance(raw_runs, list):
+            raise ValueError("runs must be a list.")
+
+        runs = []
+        for idx, run in enumerate(raw_runs):
+            if not isinstance(run, dict):
+                raise ValueError(f"Run {idx} must be an object.")
+            item = dict(run)
+            if "data" in item and not isinstance(item["data"], np.ndarray):
+                item["data"] = np.asarray(item["data"], dtype=float)
+            runs.append(item)
+
+        wheel_radius_m = _positive_or_none(payload.get("wheel_radius_m"), "wheel_radius_m") or 0.028
+        track_width_m = _positive_or_none(payload.get("track_width_m"), "track_width_m")
+        gearing = _positive_or_none(payload.get("gearing"), "gearing") or 1.0
+        sigma = _positive_or_none(payload.get("sigma"), "sigma") or 3.0
+        gyro_threshold = _positive_or_none(
+            payload.get("gyro_threshold_deg_s2"), "gyro_threshold_deg_s2"
+        ) or 1200.0
+
+        trial_id_norm = normalize_trial_id(str(payload.get("trial_id") or "")) if payload.get("trial_id") else None
+        if action == "retry" and trial_id_norm and not payload.get("runs"):
+            runs = [
+                r for r in runs
+                if normalize_trial_id(str(r.get("meta", {}).get("test") or r.get("name") or "")) != trial_id_norm
+            ]
+
+        audit = audit_corner_box_session(
+            runs,
+            wheel_radius_m=wheel_radius_m,
+            track_width_m=track_width_m,
+            sigma=sigma,
+            gyro_threshold_deg_s2=gyro_threshold,
+        )
+
+        cb_session = CornerBoxSession(wheel_radius_m=wheel_radius_m, track_width_m=track_width_m)
+        for run in runs:
+            tid = normalize_trial_id(str(run.get("meta", {}).get("test") or run.get("name") or ""))
+            if tid is not None:
+                cb_session.record_run(run)
+        if action == "retry" and trial_id_norm and not payload.get("runs"):
+            cb_session.retry_trial(trial_id_norm)
+        trials_dict = cb_session.to_dict()["trials"]
+        for spec in TRIAL_SPECS:
+            if spec.trial_id in trials_dict:
+                trials_dict[spec.trial_id]["label"] = spec.label
+                trials_dict[spec.trial_id]["name"] = spec.name
+                trials_dict[spec.trial_id]["tier"] = spec.tier
+
+        fit_result = None
+        fit_note = None
+        model_summary = None
+        want_fit = bool(payload.get("fit", True)) or action == "fit"
+        require_fit = bool(payload.get("require_fit", False)) or action == "fit"
+        fit_runs = list(audit["ok_runs"]) + list(audit["non_corner_box_runs"])
+        if want_fit and fit_runs:
+            try:
+                fit_result = fit_corner_box(
+                    fit_runs,
+                    wheel_radius_m=wheel_radius_m,
+                    track_width_m=track_width_m,
+                    gearing=gearing,
+                    weigh_in=payload.get("weigh_in"),
+                    poses=payload.get("poses"),
+                )
+                model_summary = summarize_fit(fit_result)
+            except (ValueError, RuntimeError) as exc:
+                if require_fit:
+                    raise ValueError(str(exc)) from exc
+                fit_note = str(exc)
+        elif action == "fit" and not fit_runs:
+            raise ValueError("No accepted Corner-Box session runs found yet. Run T1-T3 or T1-T5 first.")
+
+        tier_status = audit["tier_status"]
+        tier_num = int(tier_status.get("tier", 0) or 0)
+        if not runs and action in ("run_tier", "retry"):
+            message = (
+                f"No Corner-Box session recorded yet for '{name}'. "
+                "Collect T1-T3 (Tier 1) or T1-T5 (Tier 2) on the hub, or pass trial runs."
+            )
+        elif audit["flagged_trials"]:
+            message = (
+                f"Corner-Box Tier {tier_num}: {len(audit['ok_runs'])} ok, "
+                f"{len(audit['flagged_trials'])} flagged."
+            )
+        else:
+            message = f"{tier_status.get('tier_name', 'Corner-Box')}: {len(audit['ok_runs'])} ok."
+
+        return self._json(200, {
+            "audits": audit["audits"],
+            "flagged_trials": audit["flagged_trials"],
+            "ok_count": len(audit["ok_runs"]),
+            "tier_status": tier_status,
+            "tier": tier_num,
+            "trials": trials_dict,
+            "trial": trials_dict.get(trial_id_norm) if trial_id_norm else None,
+            "fit": fit_result,
+            "model": model_summary,
+            "fit_note": fit_note,
+            "message": message,
+        })
+
+    def _telemetry_observe(self):
+        """Run the Disturbance Observer (DOB) on 50 Hz hub telemetry."""
+        import numpy as np
+        from overboard.sysid.disturbance_observer import (
+            DEFAULT_CUTOFF_HZ,
+            DEFAULT_FORCE_THRESHOLD_N,
+            DisturbanceObserver,
+            compare_plan_vs_reality,
+        )
+
+        payload = self._read_body()
+        telemetry = (
+            payload.get("telemetry")
+            if payload.get("telemetry") is not None
+            else payload.get("session_csv", payload.get("lines", payload.get("rows")))
+        )
+        if telemetry is None and payload.get("job_id"):
+            job = self.server.get_job(str(payload["job_id"]))
+            if job is None:
+                return self._error(404, "Unknown job.")
+            session_file = job.output_dir / "session.csv"
+            if not session_file.is_file():
+                raise ValueError("No recorded session CSV exists for that job.")
+            telemetry = str(session_file)
+        if telemetry is None:
+            raise ValueError("Telemetry data is required.")
+
+        config = payload.get("config")
+        if config is not None and not isinstance(config, dict):
+            raise ValueError("config must be an object.")
+        cutoff_hz = _positive_or_none(payload.get("cutoff_hz"), "cutoff_hz") or DEFAULT_CUTOFF_HZ
+        force_threshold_n = (
+            _positive_or_none(payload.get("force_threshold_n"), "force_threshold_n")
+            or DEFAULT_FORCE_THRESHOLD_N
+        )
+        linear_drag = float(payload.get("linear_drag_n_s_m") or 0.0)
+        angular_drag = float(payload.get("angular_drag_nm_s_rad") or 0.0)
+        if not (math.isfinite(linear_drag) and math.isfinite(angular_drag)):
+            raise ValueError("Drag coefficients must be finite numbers.")
+
+        planned_samples = payload.get("planned_samples")
+        if planned_samples is None:
+            planned_samples = payload.get("trajectory")
+        if isinstance(planned_samples, dict):
+            if isinstance(planned_samples.get("trajectory"), dict):
+                planned_samples = planned_samples["trajectory"].get("samples")
+            else:
+                planned_samples = planned_samples.get("samples")
+
+        observer = DisturbanceObserver(
+            config=config,
+            cutoff_hz=cutoff_hz,
+            force_threshold_n=force_threshold_n,
+            linear_drag_n_s_m=linear_drag,
+            angular_drag_nm_s_rad=angular_drag,
+        )
+        obs = observer.observe(
+            telemetry,
+            planned_samples=planned_samples,
+            segment_samples=payload.get("segment_samples"),
+            waypoints=payload.get("waypoints"),
+            default_segment_index=int(payload.get("default_segment_index") or 0),
+        )
+        result = obs.to_dict()
+        rms_f = float(np.sqrt(np.mean(obs.f_hat_ext_n ** 2))) if obs.f_hat_ext_n.size else 0.0
+        peak_f = float(np.max(np.abs(obs.f_hat_ext_n))) if obs.f_hat_ext_n.size else 0.0
+        rms_tau = float(np.sqrt(np.mean(obs.tau_hat_ext_nm ** 2))) if obs.tau_hat_ext_nm.size else 0.0
+        interactions_ui = []
+        for item in obs.interaction_forces:
+            entry = dict(item)
+            entry.setdefault("waypoint", int(item.get("segment_index", 0)) + 1)
+            entry.setdefault(
+                "torque_nm",
+                round(float(item.get("force_n", 0.0)) * float(item.get("moment_arm_m", 0.0)), 4),
+            )
+            interactions_ui.append(entry)
+        result["interactions"] = interactions_ui
+        result["rms_force_residual_n"] = rms_f
+        result["peak_force_residual_n"] = peak_f
+        result["rms_torque_residual_nm"] = rms_tau
+        result["summary"] = (
+            "; ".join(obs.cards)
+            if obs.cards
+            else f"No external load spikes above {force_threshold_n:.2f} N (RMS {rms_f:.2f} N)."
+        )
+        if planned_samples:
+            try:
+                result["comparison"] = compare_plan_vs_reality(
+                    planned_samples,
+                    telemetry,
+                    track_width_m=(config or {}).get("track_width")
+                    if isinstance(config, dict)
+                    else None,
+                )
+            except (TypeError, ValueError):
+                pass
+        return self._json(200, result)
+
+    def _telemetry_bake(self):
+        """Bake empirical interaction forces into a mission document."""
+        from overboard.sysid.disturbance_observer import (
+            DisturbanceObserver,
+            bake_interaction_forces,
+        )
+
+        payload = self._read_body()
+        mission = payload.get("mission")
+        if mission is None and "waypoints" in payload:
+            mission = {"waypoints": payload["waypoints"]}
+        elif isinstance(mission, list):
+            mission = {"waypoints": mission}
+        if not isinstance(mission, dict) or not isinstance(mission.get("waypoints"), list):
+            raise ValueError("A mission object with waypoints is required.")
+
+        interactions = payload.get("interactions")
+        if interactions is None:
+            interactions = payload.get("interaction_forces")
+        if interactions is None and isinstance(payload.get("report"), dict):
+            interactions = (
+                payload["report"].get("interaction_forces")
+                or payload["report"].get("interactions")
+            )
+        if interactions is None:
+            telemetry = (
+                payload.get("telemetry")
+                if payload.get("telemetry") is not None
+                else payload.get("session_csv", payload.get("lines", payload.get("rows")))
+            )
+            if telemetry is None:
+                raise ValueError("interactions list or telemetry data is required.")
+            planned = payload.get("planned_samples")
+            if planned is None:
+                planned = payload.get("trajectory")
+            observer = DisturbanceObserver(config=payload.get("config"))
+            obs = observer.observe(
+                telemetry,
+                planned_samples=planned,
+                segment_samples=payload.get("segment_samples"),
+                waypoints=mission.get("waypoints"),
+            )
+            interactions = obs.interaction_forces
+        if not isinstance(interactions, list):
+            raise ValueError("interactions must be a list.")
+
+        baked = bake_interaction_forces(
+            dict(mission),
+            interactions,
+            replace=bool(payload.get("replace", True)),
+        )
+        return self._json(200, {
+            "mission": baked,
+            "interaction_forces": baked["interaction_forces"],
+        })
+
+    def _pybricks_import(self):
+        """Parse a Pybricks DriveBase script and synthesize a 50 Hz trajectory."""
+        from overboard.importers.pybricks_script import (
+            PybricksScriptError,
+            record_pybricks_script,
+        )
+        from overboard.models.pybricks_drivebase import (
+            DEFAULT_DT_S,
+            DEFAULT_SETTLE_TIME_S,
+            score_pybricks_script_audit,
+            synthesize_pybricks_trajectory,
+        )
+        from overboard.models.robot_model import RobotConfig
+
+        payload = self._read_body()
+        source = payload.get("source")
+        if source is None:
+            source = payload.get("script")
+        if not isinstance(source, str) or not source.strip():
+            raise ValueError("A Pybricks Python script source is required.")
+
+        start_pose = payload.get("start_pose")
+        if start_pose is not None:
+            if isinstance(start_pose, dict):
+                x0 = _finite_number(start_pose.get("x", 0.2), "start_pose.x")
+                y0 = _finite_number(start_pose.get("y", 0.2), "start_pose.y")
+                if start_pose.get("heading") is not None:
+                    h0 = _finite_number(start_pose.get("heading"), "start_pose.heading")
+                else:
+                    h0 = math.radians(
+                        _finite_number(start_pose.get("heading_deg", 0.0), "start_pose.heading_deg")
+                    )
+                start_pose = (x0, y0, h0)
+            elif isinstance(start_pose, (list, tuple)) and len(start_pose) == 3:
+                start_pose = tuple(_finite_number(v, "start_pose") for v in start_pose)
+            else:
+                raise ValueError(
+                    "start_pose must be a [x, y, heading] list or {x, y, heading_deg} object."
+                )
+
+        dt = _positive_or_none(payload.get("dt"), "dt") or DEFAULT_DT_S
+        settle_raw = payload.get("settle_time_s")
+        if settle_raw is not None:
+            settle_time_s = _finite_number(settle_raw, "settle_time_s")
+            if settle_time_s < 0.0:
+                raise ValueError("settle_time_s cannot be negative.")
+        else:
+            settle_time_s = DEFAULT_SETTLE_TIME_S
+
+        raw_cfg = payload.get("config") or payload.get("robot_config")
+        robot_cfg = None
+        if raw_cfg is not None:
+            if not isinstance(raw_cfg, dict):
+                raise ValueError("config must be an object.")
+            robot_cfg = RobotConfig(raw_cfg)
+
+        try:
+            recorded = record_pybricks_script(source, start_pose=start_pose)
+            synthesized = synthesize_pybricks_trajectory(
+                recorded,
+                robot_config=robot_cfg,
+                start_pose=recorded.start_pose,
+                dt=dt,
+                settle_time_s=settle_time_s,
+            )
+        except PybricksScriptError as exc:
+            raise ValueError(str(exc)) from exc
+
+        rc = synthesized.get("robot_config")
+        rc_dict = (
+            dict(rc)
+            if isinstance(rc, dict)
+            else {
+                "mass": float(rc.mass),
+                "inertia": float(rc.inertia),
+                "track_width": float(rc.track_width),
+                "wheel_radius": float(rc.wheel_radius),
+                "v_max_rad_s": float(rc.v_max_rad_s),
+                "t_max_nm": float(rc.t_max_nm),
+                "gearing": float(rc.gearing),
+                "cof": float(rc.cof),
+                "width_m": float(getattr(rc, "width_m", RobotConfig.DEFAULT_WIDTH_M)),
+                "length_m": float(getattr(rc, "length_m", RobotConfig.DEFAULT_LENGTH_M)),
+                "front_bumper_m": float(getattr(rc, "front_bumper_m", RobotConfig.DEFAULT_FRONT_BUMPER_M)),
+                "back_bumper_m": float(getattr(rc, "back_bumper_m", RobotConfig.DEFAULT_BACK_BUMPER_M)),
+            }
+            if rc is not None
+            else None
+        )
+
+        waste_metrics = dict(synthesized["waste_metrics"])
+        waste_metrics.setdefault("settling_pause_s", float(waste_metrics.get("settle_time_s", 0.0)))
+        waste_metrics.setdefault("turn_count", int(waste_metrics.get("num_turns", 0)))
+
+        audit_data = None
+        reach_data = None
+        try:
+            audit_data = score_pybricks_script_audit(
+                synthesized,
+                scoring_profile=str(payload.get("scoring_profile") or "balanced").lower(),
+                target_time_s=payload.get("target_time_s"),
+                max_time_s=payload.get("max_time_s"),
+                envelope_limit_m=float(payload.get("envelope_limit_m") or 0.02),
+            )
+            reach_data = dict(audit_data.get("reachability") or {})
+            max_env_m = float(reach_data.get("max_envelope_radius_m", 0.0))
+            reach_data.setdefault("max_envelope_m", max_env_m)
+            reach_data.setdefault("max_envelope_cm", max_env_m * 100.0)
+        except ImportError:
+            audit_data = None
+
+        return self._json(200, {
+            "commands": [c.as_dict() for c in recorded.commands],
+            "motion_commands": [c.as_dict() for c in recorded.motion_commands],
+            "alignment": recorded.alignment.as_dict(),
+            "wheel_diameter_mm": recorded.wheel_diameter_mm,
+            "axle_track_mm": recorded.axle_track_mm,
+            "final_settings": recorded.final_settings,
+            "speed_split_sequences": recorded.speed_split_sequences,
+            "action_boundaries": recorded.action_boundaries,
+            "warnings": list(recorded.warnings),
+            "samples": synthesized["samples"],
+            "waypoints": synthesized["waypoints"],
+            "segments": synthesized["segments"],
+            "waste_metrics": waste_metrics,
+            "start_pose": synthesized["start_pose"],
+            "robot_config": rc_dict,
+            "score": audit_data.get("score") if audit_data else None,
+            "score_version": audit_data.get("score_version") if audit_data else None,
+            "categories": audit_data.get("categories") if audit_data else None,
+            "ratios": audit_data.get("ratios") if audit_data else None,
+            "passed": audit_data.get("passed") if audit_data else None,
+            "audit_card": audit_data.get("audit_card") if audit_data else None,
+            "audit": audit_data,
+            "reachability": reach_data,
+            "cpu_summary": audit_data.get("cpu_summary") if audit_data else None,
+        })
+
     def _save_sheet(self):
         """Save the operator's measurements."""
         payload = self._read_body()
@@ -2800,6 +3375,7 @@ class StudioHandler(BaseHTTPRequestHandler):
             # one is still finishing.
             job.cancel_requested = True
             _terminate_tree(job.proc)
+            job.notify_done()
         return self._json(200, job.snapshot())
 
     def _save_mission(self):
@@ -2807,8 +3383,10 @@ class StudioHandler(BaseHTTPRequestHandler):
         mission = payload.get("mission")
         if mission is not None:
             waypoints, scoring = mission_parts(mission)
+            extras = mission_extras(mission)
         else:
             waypoints, scoring = payload.get("waypoints"), payload.get("scoring") or {}
+            extras = mission_extras(payload)
         if not isinstance(waypoints, list) or len(waypoints) < 2:
             raise ValueError("A mission needs at least two waypoints.")
         # The score's timing metadata travels with the mission, so a save
@@ -2821,7 +3399,8 @@ class StudioHandler(BaseHTTPRequestHandler):
         ensure_mission_repo()
         path = MISSIONS_DIR / f"{name}.json"
         with open(path, "w", encoding="utf-8") as handle:
-            json.dump(mission_document(waypoints, scoring), handle, indent=1)
+            json.dump(mission_document(waypoints, scoring, extras=extras),
+                      handle, indent=1)
         # Every save is a commit, so the mission has a history.
         commit, commit_error = commit_mission(
             name, payload.get("message") or f"Mission {name}")
@@ -2847,11 +3426,13 @@ class StudioHandler(BaseHTTPRequestHandler):
             raise ValueError("Give the commit to restore.")
         waypoints = restore_mission(name, sha)
         mission_waypoints, scoring = mission_parts(waypoints)
+        extras = mission_extras(waypoints)
         if mission_waypoints is None:
             raise ValueError("That commit is not a mission.")
         return self._json(200, {"name": name, "waypoints": mission_waypoints,
                                 "scoring": scoring,
-                                "mission": mission_document(mission_waypoints, scoring),
+                                **extras,
+                                "mission": mission_document(mission_waypoints, scoring, extras=extras),
                                 "history": mission_history(name)})
 
 
@@ -2892,10 +3473,13 @@ def build_initial(config_path=None, waypoints_path=None, auto_solve=False, optio
             waypoint_file = REPO_ROOT / waypoint_file
         data = _read_json(waypoint_file)
         mission_waypoints, scoring = mission_parts(data)
+        extras = mission_extras(data)
         if mission_waypoints is not None:
             initial["waypoints"] = mission_waypoints
             if scoring:
                 initial["scoring"] = scoring
+            if extras:
+                initial.update(extras)
     return initial
 
 

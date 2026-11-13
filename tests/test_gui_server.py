@@ -1553,12 +1553,12 @@ class TestStudioHelpers(unittest.TestCase):
         command = gui_server.build_command(*base, {"propagation": "sideways"})
         self.assertNotIn("--propagation", command)
 
-    def test_the_force_weight_and_the_polish_are_passed_through(self):
+    def test_the_force_weight_is_passed_through_and_polish_is_not(self):
         base = (Path("."), Path("c.json"), Path("w.json"), Path("o.traj"))
         command = gui_server.build_command(*base, {"force_weight": 0.005, "polish": True})
         joined = " ".join(str(part) for part in command)
         self.assertIn("--force-weight 0.005", joined)
-        self.assertIn("--polish", joined)
+        self.assertNotIn("--polish", joined)
 
         command = gui_server.build_command(*base, {"force_weight": 0.0, "polish": False})
         joined = " ".join(str(part) for part in command)
@@ -1909,6 +1909,177 @@ class TestValidationVerdict(unittest.TestCase):
     def test_the_last_report_wins(self):
         job = self._job([self._report(1, False), self._report(1, True)])
         self.assertIs(gui_server._validation_verdict(job), True)
+
+    def test_progress_protocol_weights_and_monotonic_percent(self):
+        """The 5-stage progress schema maps stages and candidates monotonically to 0..100%."""
+        from overboard.core.progress import (
+            PROGRESS_MARKER,
+            STAGE_ORDER,
+            STAGE_WEIGHTS,
+            build_progress_payload,
+            compute_overall_percent,
+            format_progress_line,
+            parse_progress_line,
+        )
+
+        self.assertEqual(
+            STAGE_ORDER,
+            ("seeding", "solve", "audit_cpu", "reachability_immrax", "scoring"),
+        )
+        self.assertAlmostEqual(sum(STAGE_WEIGHTS.values()), 1.0, places=6)
+
+        # Monotonic progression across a 3-candidate pipeline
+        points = [
+            compute_overall_percent("seeding", 0.0, 1, 3),
+            compute_overall_percent("seeding", 1.0, 1, 3),
+            compute_overall_percent("solve", 0.5, 1, 3),
+            compute_overall_percent("solve", 1.0, 2, 3),
+            compute_overall_percent("solve", 1.0, 3, 3),
+            compute_overall_percent("audit_cpu", 0.5, 1, 3),
+            compute_overall_percent("reachability_immrax", 0.5, 1, 3),
+            compute_overall_percent("audit_cpu", 0.5, 2, 3),
+            compute_overall_percent("reachability_immrax", 1.0, 2, 3),
+            compute_overall_percent("audit_cpu", 0.5, 3, 3),
+            compute_overall_percent("reachability_immrax", 1.0, 3, 3),
+            compute_overall_percent("scoring", 1.0, 3, 3),
+        ]
+        for earlier, later in zip(points, points[1:]):
+            self.assertLessEqual(earlier, later)
+        self.assertEqual(points[0], 0.0)
+        self.assertEqual(points[-1], 100.0)
+
+        # NaN and Infinity are sanitized so JSON is always valid
+        payload = build_progress_payload(
+            "reachability_immrax",
+            substage="interval_rollout",
+            stage_fraction=0.5,
+            candidate_index=1,
+            candidate_total=3,
+            detail="Propagating reachability tube: Tick 184/450",
+            elapsed_s=14.2,
+            eta_s=float("inf"),
+            job_id="job42",
+            extra={"tick": 184, "total_ticks": 450, "bad": float("nan")},
+        )
+        line = format_progress_line(payload)
+        self.assertTrue(line.startswith(PROGRESS_MARKER))
+        self.assertNotIn("NaN", line)
+        self.assertNotIn("Infinity", line)
+        parsed = parse_progress_line(line)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["job_id"], "job42")
+        self.assertEqual(parsed["stage"], "reachability_immrax")
+        self.assertEqual(parsed["stage_index"], 4)
+        self.assertEqual(parsed["stage_total"], 5)
+        self.assertEqual(parsed["substage"], "interval_rollout")
+        self.assertEqual(parsed["tick"], 184)
+        self.assertIsNone(parsed["bad"])
+
+    def test_job_log_intercepts_progress_lines_without_polluting_error_log(self):
+        """Progress lines update job.progress and job.progress_history while keeping job.lines human-readable."""
+        from overboard.core.progress import build_progress_payload, format_progress_line
+
+        progress_line = format_progress_line(
+            build_progress_payload(
+                "solve",
+                stage_fraction=0.5,
+                candidate_index=1,
+                candidate_total=2,
+                detail="Candidate 1/2 | IPOPT iter 15",
+                extra={"iter": 15, "cost": 2.345},
+            )
+        )
+        job = self._job(["Solving 2 candidates...", progress_line, "error: solver failed"])
+        self.assertEqual(list(job.lines), ["Solving 2 candidates...", "error: solver failed"])
+        self.assertIsNotNone(job.progress)
+        self.assertEqual(job.progress["job_id"], "job1")
+        self.assertEqual(job.progress["stage"], "solve")
+        self.assertEqual(job.progress["iter"], 15)
+        self.assertEqual(len(job.progress_history), 1)
+        snap = job.snapshot()
+        self.assertEqual(snap["progress"]["stage"], "solve")
+
+    def test_job_progress_route_serves_json_and_sse_stream(self):
+        """GET /api/jobs/<id>/progress serves both JSON snapshots and text/event-stream SSE."""
+        from overboard.core.progress import build_progress_payload, format_progress_line
+
+        server = gui_server.create_server(0, {}, {})
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        try:
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                _request(f"{base}/api/jobs/unknown/progress")
+            self.assertEqual(ctx.exception.code, 404)
+
+            job = gui_server.Job(server.next_job_id(), "stream-test", Path(tempfile.gettempdir()))
+            server.add_job(job)
+
+            def producer():
+                time.sleep(0.05)
+                job.log(
+                    format_progress_line(
+                        build_progress_payload(
+                            "seeding",
+                            stage_fraction=1.0,
+                            candidate_index=1,
+                            candidate_total=2,
+                            detail="Prepared frontier seeds",
+                        )
+                    )
+                )
+                time.sleep(0.05)
+                job.log(
+                    format_progress_line(
+                        build_progress_payload(
+                            "reachability_immrax",
+                            substage="interval_rollout",
+                            stage_fraction=0.5,
+                            candidate_index=1,
+                            candidate_total=2,
+                            detail="Propagating reachability tube: Tick 50/100",
+                        )
+                    )
+                )
+                job.status = "ok"
+                job.finished = time.time()
+                job.notify_done()
+
+            prod_thread = threading.Thread(target=producer, daemon=True)
+            prod_thread.start()
+
+            # Stream via SSE header
+            req = urllib.request.Request(
+                f"{base}/api/jobs/{job.id}/progress",
+                headers={"Accept": "text/event-stream"},
+            )
+            with urllib.request.urlopen(req, timeout=10) as response:
+                self.assertIn("text/event-stream", response.headers.get("Content-Type", ""))
+                raw_sse = response.read().decode("utf-8")
+            prod_thread.join(timeout=5)
+
+            data_lines = [
+                json.loads(line[len("data: "):])
+                for line in raw_sse.splitlines()
+                if line.startswith("data: ")
+            ]
+            self.assertGreaterEqual(len(data_lines), 3)
+            self.assertEqual(data_lines[0]["stage"], "seeding")
+            self.assertEqual(data_lines[1]["stage"], "reachability_immrax")
+            self.assertEqual(data_lines[1]["substage"], "interval_rollout")
+            self.assertTrue(data_lines[-1].get("done"))
+            self.assertEqual(data_lines[-1]["status"], "ok")
+
+            # JSON snapshot mode
+            status, snap = _request(f"{base}/api/jobs/{job.id}/progress")
+            self.assertEqual(status, 200)
+            self.assertEqual(snap["job_id"], job.id)
+            self.assertEqual(snap["status"], "ok")
+            self.assertEqual(len(snap["history"]), 2)
+            self.assertEqual(snap["progress"]["stage"], "reachability_immrax")
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 if __name__ == "__main__":
